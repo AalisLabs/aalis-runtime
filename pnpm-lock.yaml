@@ -124,7 +124,7 @@ importers:
         specifier: workspace:>=0.1.2-beta.2 <1.0.0
         version: link:../api-host-logs
       '@aalis/api-host-paths':
-        specifier: workspace:>=0.4.0-beta.2 <1.0.0
+        specifier: workspace:>=0.4.0-beta.3 <1.0.0
         version: link:../api-host-paths
       '@aalis/api-host-restart':
         specifier: workspace:>=0.1.1-beta.2 <1.0.0
@@ -133,7 +133,7 @@ importers:
         specifier: workspace:>=0.1.0-beta.2 <1.0.0
         version: link:../api-host-shutdown
       '@aalis/api-plugin-source':
-        specifier: workspace:>=0.4.0-beta.2 <1.0.0
+        specifier: workspace:>=0.4.0-beta.3 <1.0.0
         version: link:../api-plugin-source
       '@aalis/schema-config':
         specifier: workspace:>=0.18.0-beta.2 <1.0.0

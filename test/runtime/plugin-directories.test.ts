@@ -55,10 +55,25 @@ describe('从接着的目录装载（真实子进程）', () => {
     ]);
   });
 
-  it('目录里的插件引的 @aalis 包是宿主那一份：安装集根上的，或只有宿主的插件才解析得到的；自己文件夹里那份 core 不用', () => {
-    expect(observed.first).toEqual({ core: 'host', contract: 'host', priv: 'her folder', inner: 'v1' });
+  // 探针接目录时给的规则：只有 @aalis 打头的包与宿主共用
+  it('规则说共用的包是宿主那一份：安装集根上的，或只有宿主的插件才解析得到的，自己文件夹里那份不用；规则说不共用的取自己文件夹里的', () => {
+    expect(observed.first).toEqual({
+      core: 'host',
+      contract: 'host',
+      priv: 'her folder',
+      plain: 'her folder',
+      inner: 'v1',
+    });
     expect(observed.coreIsHostCopy).toBe(true);
     expect(observed.builtin).toBe('string');
+  });
+
+  it('规则只被问到包名：相对路径、绝对路径与 Node 内置模块不问', () => {
+    expect(observed.asked).toEqual(['@aalis/core', '@aalis/zz-contract', 'plain-lib', 'private-lib']);
+  });
+
+  it('规则说都共用时：安装集根上有的包取宿主那一份，相对路径与包内别名照常是包内的文件', () => {
+    expect(observed.solo).toEqual({ plain: 'host', inner: 'solo', aliased: 'solo' });
   });
 
   // 接目录的一方管得住往目录里写；里面的链接指到外面时，改链接指向的文件不经这道管束，所以不能装
@@ -95,6 +110,11 @@ describe('从接着的目录装载（真实子进程）', () => {
     expect(after.escapes).toBe(true);
     expect(observed.heldAgain).toBe(true);
   });
+
+  // 各组两项：目录里导入的定义、宿主的加载器导入的定义（这里它没有 stale，不受接目录、摘目录影响）
+  it('目录里导入的定义：目录摘掉之后算来源撤掉了，再接上又不算', () => {
+    expect(observed.stale).toEqual({ attached: [false, false], detached: [true, false], again: [false, false] });
+  });
 });
 
 describe('不在接着的目录里的包照旧交给宿主的加载器', () => {
@@ -104,7 +124,7 @@ describe('不在接着的目录里的包照旧交给宿主的加载器', () => {
   });
   const logger = new DefaultLogger('myapp:loader');
   const desc: PluginDescriptor = { name: 'zz-hosted', source: 'mem' };
-  function wrap(primary: Pick<PluginLoader, 'load' | 'reload'>) {
+  function wrap(primary: Pick<PluginLoader, 'load' | 'reload' | 'stale'>) {
     const dir = mkdtempSync(join(tmpdir(), 'aalis-plugin-dirs-'));
     dirs.push(dir);
     const loader = withPluginDirectories({ discover: async () => [desc], ...primary }, dir);
@@ -120,8 +140,8 @@ describe('不在接着的目录里的包照旧交给宿主的加载器', () => {
   it('load 交给它的 load，reload 交给它的 reload；接上一个空目录不改变发现到的', async () => {
     const calls: string[] = [];
     const { loader, dir } = wrap({ load: recording(calls, 'load'), reload: recording(calls, 'reload') });
-    loader.attach(dir).detach();
-    loader.attach(dir);
+    loader.attach(dir, () => false).detach();
+    loader.attach(dir, () => false);
     expect(await loader.discover(logger)).toEqual([desc]);
     await loader.load(desc, logger);
     await loader.reload?.(desc, logger);
@@ -135,14 +155,25 @@ describe('不在接着的目录里的包照旧交给宿主的加载器', () => {
     expect(calls).toEqual(['load zz-hosted']);
   });
 
+  it('不是从接着的目录导入的定义，来源撤掉了没有照它的 stale 回答；它没有 stale 时算没撤掉', () => {
+    const definition = definePlugin({ name: 'zz-hosted', apply() {} });
+    const answers: boolean[] = [];
+    for (const stale of [() => true, () => false, undefined]) {
+      const { loader } = wrap({ load: recording([], 'load'), ...(stale && { stale }) });
+      answers.push(loader.stale?.(definition) as boolean);
+    }
+    expect(answers).toEqual([true, false, false]);
+  });
+
   it('接目录：相对路径、不存在的目录、已经接着的目录（经符号链接指到它的也算）都抛错', () => {
     const { loader, dir } = wrap({ load: recording([], 'load') });
-    expect(() => loader.attach('relative/plugins')).toThrow(/absolute/);
-    expect(() => loader.attach(join(dir, 'missing'))).toThrow(/ENOENT/);
-    loader.attach(dir);
+    const none = () => false;
+    expect(() => loader.attach('relative/plugins', none)).toThrow(/absolute/);
+    expect(() => loader.attach(join(dir, 'missing'), none)).toThrow(/ENOENT/);
+    loader.attach(dir, none);
     symlinkSync(dir, join(dir, 'alias'));
-    expect(() => loader.attach(dir)).toThrow(/already attached/);
-    expect(() => loader.attach(join(dir, 'alias'))).toThrow(/already attached/);
+    expect(() => loader.attach(dir, none)).toThrow(/already attached/);
+    expect(() => loader.attach(join(dir, 'alias'), none)).toThrow(/already attached/);
   });
 });
 
@@ -412,6 +443,8 @@ describe('接上的目录的句柄', () => {
     write(`${dir}/dist/index.js`, 'v1');
   };
   const instances = (app: App): string[] => app.plugins.getStatus().map(status => status.instanceId);
+  /** 接目录的一方给的规则，这一组用例不看它说什么 */
+  const SHARED = (): boolean => false;
 
   /** 接上 root。`held`：已登记、算作从这个目录导入的插件；`reload`：替身的重新导入 */
   async function attached(
@@ -430,6 +463,7 @@ describe('接上的目录的句柄', () => {
     apps.push(app);
     for (const definition of held) await app.plugin(definition);
     const calls: string[] = [];
+    const rules: unknown[] = [];
     const directory = attachPluginDirectory(
       app,
       {
@@ -443,16 +477,25 @@ describe('接上的目录的句柄', () => {
         },
       },
       {
-        attach: dir => ({
-          dir,
-          holds: definition => held.includes(definition),
-          detach: () => void calls.push('detach'),
-        }),
+        attach: (dir, shared) => {
+          rules.push(shared);
+          return {
+            dir,
+            holds: definition => held.includes(definition),
+            detach: () => void calls.push('detach'),
+          };
+        },
       },
       root,
+      { shared: SHARED },
     );
-    return { app, calls, errors, directory };
+    return { app, calls, errors, directory, rules };
   }
+
+  it('接目录时给的规则原样交给加载器', async () => {
+    const { rules } = await attached();
+    expect(rules).toEqual([SHARED]);
+  });
 
   it('第一遍把目录下现有的包都当新出现：没人登记的热扫描一次，登记着的这一份重新导入', async () => {
     built('a', 'zz-a');
@@ -600,6 +643,7 @@ describe('接上的目录的句柄', () => {
       },
       { attach: dir => ({ dir, holds: definition => held.includes(definition), detach() {} }) },
       root,
+      { shared: SHARED },
     );
     built('a', 'zz-hung');
     const syncing = stuck.sync();
@@ -610,38 +654,37 @@ describe('接上的目录的句柄', () => {
     expect(instances(app)).toEqual([]);
   });
 
-  it('remove 时在途的那一遍里晚登记上的插件：那一遍落定之后也卸下', async () => {
+  // 那一遍里已经导入、还没登记的，由发现驱动在登记前问加载器、丢掉（见 plugin-discovery 的用例），这里不必等它
+  it('remove 不等在途的那一遍：从这个目录装载的卸完就交回', async () => {
     let release!: () => void;
     const gate = new Promise<void>(resolve => {
       release = resolve;
     });
-    const late = definePlugin({ name: 'zz-late', apply() {} });
     const { app } = await attached();
     const directory = attachPluginDirectory(
       app,
       {
-        // 摘掉之前已经导入、之后才登记
+        // 那一遍卡着不落定（如同一批里一个不相干的插件初始化不返回）
         async rescan() {
           await gate;
-          await app.plugin(late);
           return [];
         },
         reload: async () => true,
       },
-      { attach: dir => ({ dir, holds: definition => definition === late, detach() {} }) },
+      { attach: dir => ({ dir, holds: () => false, detach() {} }) },
       root,
+      { shared: SHARED },
     );
-    built('a', 'zz-late');
+    built('a', 'zz-a');
     const syncing = directory.sync();
     await macrotask();
     let removed = false;
-    const removing = directory.remove().then(() => {
+    void directory.remove().then(() => {
       removed = true;
     });
     await macrotask();
-    expect(removed).toBe(false);
+    expect(removed).toBe(true);
     release();
-    await Promise.all([syncing, removing]);
-    expect(instances(app)).toEqual([]);
+    await syncing;
   });
 });

@@ -30,7 +30,7 @@ core 是环境无关的逻辑，runtime 是承载它的 Node 实现。要在 Den
 | `start(opts?)` | **一行启动**：解析数据目录 → 读数据目录里的 `aalis.config.yaml` 与 `secrets.yaml` → 组装 `App` 并接上宿主路径与配置文档 → 挂 SIGINT/SIGTERM/SIGHUP 优雅退出（SIGHUP 即关掉所在的终端；stdout、stderr 写出错 EIO 或 EPIPE 时同样停机，respawn 出来的后代关掉终端时收不到 SIGHUP、靠这一条；写已挂断的终端出错不打断停机；SIGINT 开始停机时在 stderr 提示改按 Ctrl+\ 当场退出，SIGQUIT 不接）→ 从安装集的 `node_modules` 发现并登记已装插件，等该起的插件都起来过（没有正在初始化的插件）；另有进程级重生。返回 `App`。数据目录见「数据目录」一节，装配顺序见「start 的装配顺序」。 |
 | `createNodeModulesPluginLoader(appDir)` | **独立部署**插件加载器：读安装集（绝对路径）`package.json` 的 `dependencies`+`optionalDependencies`，按 `@aalis/api-plugin-source` 的 `declaresPlugin`（**唯一标准：`keywords` 含 `aalis-plugin`**；契约 `aalis-api`/前端 `aalis-interface`/核心 `aalis-core`/工具链 `aalis-runtime`/工具库 `aalis-util` 因不带该词自然排除，无名前缀/service/subsystem 回退、无 marker 排除）发现并动态 import。包目录按 `node_modules` 逐级上溯定位，入口按 `import()` 的规则解析（`exports` 取 `"."` 的 import 条件目标，没有 `exports` 时按 `main`）。 |
 | `createFsPluginLoader(packagesDir)` | **monorepo 自托管**加载器：扫给定的 packages 目录（绝对路径，本仓库入口传 `<仓库>/packages`），复用同一 `aalis-plugin` 纯关键词正向门，入口与 node_modules 加载器同一份解析。 |
-| `createPluginDiscovery(app, loader, store, options?)` | 发现驱动（加载器的 `discover` / `load` / `reload` 各多收一个 `Logger`，由它交来 App 日志器下的 `loader` 子日志器）：`loadAll()` 发现并导入全部插件，按配置存储取各实例的配置（解析密钥引用后）与禁用标记（含 `name:suffix` 实例），逐个交给 `app.plugin`，返回时该起的插件都起来过了（没有正在初始化的插件）；`rescan()` 登记新出现的插件与配置里尚未注册的 `name:suffix` 实例，返回本次新登记的主实例名（插件名，即包名），即 `plugin-source` 服务的实现；`registerConfiguredInstances()` 只登记配置里尚未注册的 `name:suffix` 实例（模块取注册表里该模块在册实例的定义，主实例优先；主实例已卸载时取同模块其它在册实例的），供配置热重载调用。插件名即包名：定义的 `name` 与描述符名（包名）不同的包报错拒载；名字已登记的不再导入（宿主直接登记的另告警），同一轮发现到同名的两份只导入前一份，告警点名两处来源；`loaded(name)` 只看主实例，以 `name` 登记的主实例是经本驱动登记的回 `true`；`declaredProvides(name)` 回这个包的包清单声明要提供的服务，主实例在册看主实例、不在时看同一个包在册的后缀实例，没有在册的实例、或它不是经本驱动登记的回 `undefined`；`loadFailure(name)` 回这个包上一次导入没成的原因（导入抛错、入口不是插件定义、定义名与包名不同、备登记项时出错），每次导入这个包之前清掉；`reload(name)` 给已登记的包换代码：重新发现这个包、经加载器的 `reload` 导入新定义（加载器没有时退化为 `load`）、过 `options.prepare`，再让它在册的各实例一起以 `plugins.reload(id, { definition, config })` 重载，全部被接受回 `true`。后缀实例的模块定义取这一批新登记的，没有就取注册表里在册的。`options.prepare(definitions)` 每批（冷启动一批、每次热扫描一批）在交给 core 之前调用一次，传入这一批要登记的定义，返回其中准备好的；被拒载、跳过的定义不经过它（`start` 在这里挂配置同步）。加载器契约 `PluginLoader`（`discover` / `load` / 可选 `reload`）与 `options` 的类型 `PluginDiscoveryOptions` 由本包导出。 |
+| `createPluginDiscovery(app, loader, store, options?)` | 发现驱动（加载器的 `discover` / `load` / `reload` 各多收一个 `Logger`，由它交来 App 日志器下的 `loader` 子日志器；加载器可选的 `stale(definition)` 回答一份导入出来的定义的来源是不是已经撤掉，登记或换上之前问一次，撤掉了的不登记）：`loadAll()` 发现并导入全部插件，按配置存储取各实例的配置（解析密钥引用后）与禁用标记（含 `name:suffix` 实例），逐个交给 `app.plugin`，返回时该起的插件都起来过了（没有正在初始化的插件）；`rescan()` 登记新出现的插件与配置里尚未注册的 `name:suffix` 实例，返回本次新登记的主实例名（插件名，即包名），即 `plugin-source` 服务的实现；`registerConfiguredInstances()` 只登记配置里尚未注册的 `name:suffix` 实例（模块取注册表里该模块在册实例的定义，主实例优先；主实例已卸载时取同模块其它在册实例的），供配置热重载调用。插件名即包名：定义的 `name` 与描述符名（包名）不同的包报错拒载；名字已登记的不再导入（宿主直接登记的另告警），同一轮发现到同名的两份只导入前一份，告警点名两处来源；`loaded(name)` 只看主实例，以 `name` 登记的主实例是经本驱动登记的回 `true`；`declaredProvides(name)` 回这个包的包清单声明要提供的服务，主实例在册看主实例、不在时看同一个包在册的后缀实例，没有在册的实例、或它不是经本驱动登记的回 `undefined`；`loadFailure(name)` 回这个包上一次导入没成的原因（导入抛错、入口不是插件定义、定义名与包名不同、备登记项时出错），每次导入这个包之前清掉；`reload(name)` 给已登记的包换代码：重新发现这个包、经加载器的 `reload` 导入新定义（加载器没有时退化为 `load`）、过 `options.prepare`，再让它在册的各实例一起以 `plugins.reload(id, { definition, config })` 重载，全部被接受回 `true`。后缀实例的模块定义取这一批新登记的，没有就取注册表里在册的。`options.prepare(definitions)` 每批（冷启动一批、每次热扫描一批）在交给 core 之前调用一次，传入这一批要登记的定义，返回其中准备好的；被拒载、跳过的定义不经过它（`start` 在这里挂配置同步）。加载器契约 `PluginLoader`（`discover` / `load` / 可选 `reload`）与 `options` 的类型 `PluginDiscoveryOptions` 由本包导出。 |
 | `createFsYamlConfigProvider(configPath, logger)` | 文件系统 + YAML 配置 provider（`configPath` 为绝对路径，读写与监听中的告警记在 `logger` 上；返回 `{config, provider}`，交给 `createConfigStore`）。保存时重新生成文件：键上方的整行注释按交来的说明写，盘上那一份里各键的次序与写在行尾的注释留着，别的整行注释不保留；生成的文本与盘上相同时不重写。 |
 | `createFsSecretsProvider(secretsPath, logger)` | 文件系统 + YAML 密钥存储（`secretsPath` 为绝对路径，`start` 传数据目录里的 `secrets.yaml`，告警记在 `logger` 上；返回 `{values, provider}`，作为 `createConfigStore` 的第三个参数）。读写、拒写与监听同配置文件；文件不存在时按空映射处理、第一次保存时建出；临时文件一律以 0600 创建。类型 `SecretProvider`、`SecretStoreInit` 由本包导出。 |
 | `parseHostArgs` / `resolveDataDir` / `derivePaths` / `isDataDirInitialized` / `initDataDir` | 数据目录的解析、路径派生与初始化，`start` 用的就是这一套；参数有误时抛 `HostArgsError`（见「数据目录」）。 |
@@ -45,7 +45,7 @@ core 是环境无关的逻辑，runtime 是承载它的 Node 实现。要在 Den
 
 两种重启都沿用原来的环境变量：前台重启的新进程继承当前进程的环境，服务形态由服务管理器按服务配置里的环境重新启动进程，都不重读 shell 的配置。改了环境变量要从改过的环境重新启动 Aalis：前台运行的先停掉，再从新开的终端启动；服务形态改了服务配置要让服务管理器重新载入（launchd 先 `bootout` 再 `bootstrap`，systemd 先 `daemon-reload` 再 `restart`）。这样重启不会丢掉启动时在命令前临时给的变量，也不与服务管理器给的环境冲突。
 
-`start` 的 `opts`：`name`（应用给自己的名字，缺省 `Aalis`，见「应用名」）、`appDir`（安装集，即部署目录，绝对路径，必填；不传时在解析数据目录之前报错并以 2 退出；数据目录缺省在它下面）、`pluginLoader`、`consoleSink` / `fileLog`（默认开）、`argv`（默认 `process.argv.slice(2)`）、`configSync`。
+`start` 的 `opts`：`name`（应用给自己的名字，必填，见「应用名」）、`appDir`（安装集，即部署目录，绝对路径，必填；数据目录缺省在它下面；这两项不传时在解析数据目录之前报错并以 2 退出）、`pluginLoader`、`consoleSink` / `fileLog`（默认开）、`argv`（默认 `process.argv.slice(2)`）、`configSync`。
 
 停机的等待上限是配置文档的顶层键 `stopTimeoutSeconds`（秒，默认 30，0 表示一直等），管理界面的系统设置里能改。终止信号、输出断开、插件请求的关机（`host-shutdown`）引起的停机与重启（`host-restart`）都至多等这么久，每次停机时现读，改了不用重启。core 不计时：一个插件的清理不返回，`App.stop()` 就一直不落定。到时记一条 error，点出还在关的插件与各自在等谁（`getStatus()` 的 `waitingFor`），然后照常写完日志、退出进程。重启的照常换新进程：服务形态的以 75 退出，进程重生的见上表 `createProcessRespawnStrategy` 一行。
 
@@ -65,7 +65,7 @@ WebUI 的历史分页依赖这一点。运行中写不进去（磁盘满、目�
 
 ## 应用名
 
-以本包为底座的另一个应用经 `start({ name })` 给自己的名字，照给人看的样子写（如 `MyApp`），没给时是 `Aalis`。只许字母与数字、字母开头、32 个字符以内，不合法时报错并以 2 退出。这个名字有两种写法：
+应用经 `start({ name })` 给自己的名字，照给人看的样子写（如 `MyApp`）。只许字母与数字、字母开头、32 个字符以内，没给或不合法时报错并以 2 退出：本包不替应用起名字。这个名字有两种写法：
 
 - **显示名**是它原样的写法（`MyApp`），用在界面标题、横幅与对外自报的名字上；
 - **应用名**是它的小写（`myapp`），由应用名派生：
@@ -76,7 +76,7 @@ WebUI 的历史分页依赖这一点。运行中写不进去（磁盘满、目�
 
 插件经 `host-paths` 服务的 `displayName` 与 `name` 读到这两种写法。
 
-本文其余各处以缺省的 `aalis` 为例（`aalis.config.yaml`、`AALIS_DATA`）。启动日志里 `Aalis Runtime <版本>`、`Aalis Core <版本>` 两行报的是这两个包的版本，不随应用名变。
+本文其余各处以名字 `Aalis` 为例（`aalis.config.yaml`、`AALIS_DATA`）。启动日志里 `Aalis Runtime <版本>`、`Aalis Core <版本>` 两行报的是这两个包的版本，不随应用名变。
 
 ## 数据目录
 
@@ -161,7 +161,7 @@ profile 只由 `--profile` 与 `AALIS_PROFILE` 给出：经 `--data` 或 `AALIS_
 ## 两种部署模型（同一套契约，两个加载器）
 
 - **独立（纯 npm/pnpm）**：`npm create aalis@latest <dir>` 生成项目——`package.json` 含所选 @aalis 插件、
-  `index.mjs`（`start({ appDir: <项目目录> })`）与数据目录 `data/`。
+  `index.mjs`（`start({ name: 'Aalis', appDir: <项目目录> })`）与数据目录 `data/`。
   运行时 `createNodeModulesPluginLoader` 从项目的 `node_modules` 发现插件。
 - **monorepo 自托管**：本仓库自身，入口 `src/index.ts` 以仓库根为安装集，从 `@aalis/runtime` 引入
   `createFsPluginLoader` 扫 `packages/`。`pnpm dev` 与从源码运行的实例都用仓库里的 `data/` 作数据目录（第一次先
@@ -171,16 +171,17 @@ profile 只由 `--profile` 与 `AALIS_PROFILE` 给出：经 `--data` 或 `AALIS_
 
 ## 安装集之外的插件目录
 
-`plugin-source` 的 `addDirectory(dir)` 把安装集之外的一个目录接成插件来源：下面每个真实的子目录是一个插件包，认法与别处相同
-（包清单的 `keywords` 含 `aalis-plugin`，入口按 `import()` 的规则解析）。`start` 自己不接任何目录；接哪个目录、什么时候
-对一遍由调用方定。数据目录的 `self/plugins` 由 [`@aalis/plugin-plugins`](https://aalis.acenyan.com/plugins/plugin-plugins) 接上并监听。
+`plugin-source` 的 `addDirectory(dir, { shared })` 把安装集之外的一个目录接成插件来源：下面每个真实的子目录是一个插件包，认法与别处相同
+（包清单的 `keywords` 含 `aalis-plugin`，入口按 `import()` 的规则解析）。`start` 自己不接任何目录；接哪个目录、哪些包
+与宿主共用一份、什么时候对一遍由调用方定。数据目录的 `self/plugins` 由 [`@aalis/plugin-plugins`](https://aalis.acenyan.com/plugins/plugin-plugins) 接上并监听。
 
 - 发现时排在宿主的加载器交来的之后。同名的两份只加载前一份，所以装进安装集的包不会被目录里同名的包顶掉。
-- 目录里的包引 `@aalis/` 打头的包时解析到宿主那一份：依次从安装集目录、宿主的加载器发现的各插件包目录解析，第一个解析
-  得出的算数（契约包往往只是各插件的依赖，从安装集根上解析不到）。所以包自己不用装 `@aalis/*`，装了也用不到，进程里
-  仍只有宿主那一份；别的依赖装在包自己的文件夹里。
+- 目录里的包引一个包（包名或包名加子路径）时，调用方给的 `shared` 说共用的解析到宿主那一份：依次从安装集目录、宿主的
+  加载器发现的各插件包目录解析，第一个解析得出的算数（契约包往往只是各插件的依赖，从安装集根上解析不到），都解析不到才
+  照常解析。所以这样的包目录里的插件自己不用装，装了也用不到，进程里仍只有宿主那一份；别的依赖装在包自己的文件夹里。
+  相对路径、包内别名与 Node 内置模块不问 `shared`。
 - 只装真实路径落在这个目录里的模块：符号链接的子目录不收；入口、或这里的模块引的文件经符号链接落到目录之外的，导入失败并
-  写明落到了哪。接目录的一方管得住往目录里写，管不住链接指向的地方。Node 内置模块与宿主的 `@aalis/` 包不在此限。
+  写明落到了哪。接目录的一方管得住往目录里写，管不住链接指向的地方。Node 内置模块与解析到宿主那一份的包不在此限。
 - 只支持 ES 模块。
 - 目录须已存在；同一个目录（按真实路径）已经接着时抛错。
 
@@ -197,8 +198,8 @@ profile 只由 `--profile` 与 `AALIS_PROFILE` 给出：经 `--data` 或 `AALIS_
 - 「包变了」看的是包清单，加上入口文件所在目录里（不进 `node_modules`）每个文件的路径、修改时间与大小：入口在 `dist/` 里的包，
   构建产物变了才算，改 `src/` 不算；入口就在包根的，整个包目录都算。
 - 装载、重新导入或卸下失败只记一条错误日志，`sync()` 不拒绝，之后照常对。开始停机之后、`remove()` 之后调的不对。
-- `remove()` 当即摘掉目录（之后的发现不再看它，它的模块解析钩子注销），把从它装载的插件各实例卸下；在途的那一遍落定之后
-  再卸一次（那一遍里晚登记上的），等它们都关完。
+- `remove()` 当即摘掉目录（之后的发现不再看它，它的模块解析钩子注销），把从它装载的插件各实例卸下，等它们都关完。已经
+  导入、还没登记的不再登记：发现驱动在登记前问加载器这份定义的来源撤掉了没有（加载器的 `stale`）。所以不等在途的那一遍。
 
 ## 怎么为别的环境写宿主
 
