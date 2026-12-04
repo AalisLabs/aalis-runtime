@@ -1,0 +1,702 @@
+import { readFileSync } from 'node:fs';
+import { afterEach, describe, expect, it } from 'vitest';
+import { type AalisConfig, ConfigSaveRefusedError, hostConfig } from '../../packages/api-host-config/src/index.js';
+import {
+  App,
+  config,
+  definePlugin,
+  defineService,
+  type Logger,
+  provide,
+  services,
+} from '../../packages/core/src/index.js';
+import { createConfigStore, installHostConfig } from '../../packages/runtime/src/config-store.js';
+import { hostedApp, NO_NOTES, registerFromDoc, type TempConfigHandle, tempConfig } from '../fixtures/app.js';
+import { pluginsSettled } from '../helpers/plugins-settled.js';
+
+// ════════════════════════════════════════════════════════════
+// 宿主配置文档（runtime/config-store）：内存态、危险键闸、落盘委托、外部变更监听，
+// 以及 installHostConfig 交给插件的 host-config（save 契约、启动偏好）。
+// core 只持运行态；这些从 core 的 ConfigManager 原样迁来，语义不变。
+// ════════════════════════════════════════════════════════════
+
+const UNSAFE_IDS = ['__proto__', 'constructor', 'prototype'] as const;
+
+const apps: App[] = [];
+afterEach(async () => {
+  for (const app of apps.splice(0)) await app.stop().catch(() => {});
+});
+function track<T extends { app: App }>(world: T): T {
+  apps.push(world.app);
+  return world;
+}
+
+function emptyStore() {
+  return createConfigStore({ logLevel: 'error', plugins: {} });
+}
+
+/** JSON / YAML 把 `__proto__` 解成自有键，对象字面量做不到。 */
+function poisonedSnapshot(): AalisConfig {
+  return JSON.parse('{"name":"T","logLevel":"error","plugins":{},"__proto__":{"pollutedA6v":"yes"}}') as AalisConfig;
+}
+
+function expectUnpoisoned(snap: object): void {
+  expect(Object.getPrototypeOf(snap)).toBe(Object.prototype);
+  expect(Object.hasOwn(snap, '__proto__')).toBe(false);
+  expect((snap as { pollutedA6v?: unknown }).pollutedA6v).toBeUndefined();
+  expect(({} as { pollutedA6v?: unknown }).pollutedA6v).toBeUndefined();
+}
+
+function expectIllegalPluginId(run: () => unknown, id: string): void {
+  expect(run).toThrow(new Error(`插件 id 不合法：${id}`));
+}
+
+/** provider 经 watch 推送新快照的接线 */
+function watched(initial: AalisConfig) {
+  let push!: (next: AalisConfig) => void;
+  const store = createConfigStore(initial, {
+    watch(onChange) {
+      push = onChange;
+      return () => {};
+    },
+  });
+  store.watch(() => {});
+  return { store, push: (next: AalisConfig) => push(next) };
+}
+
+describe('配置文档（内存态）', () => {
+  it('未传入或留空（YAML 解析成 null）的字段使用默认值', () => {
+    for (const input of [{}, { logLevel: null, plugins: null, disabledPlugins: null }]) {
+      const store = createConfigStore(input as never);
+      expect(store.get('logLevel')).toBe('info');
+      expect(store.get('plugins')).toEqual({});
+      expect(store.get('disabledPlugins')).toEqual([]);
+    }
+  });
+
+  it('setPluginConfig / removePluginConfig', () => {
+    const store = emptyStore();
+    store.setPluginConfig('a', { x: 1 });
+    expect(store.getPluginConfig('a').x).toBe(1);
+    store.removePluginConfig('a');
+    expect(store.getPluginConfig('a')).toEqual({});
+  });
+
+  it('isPluginDisabled / setPluginEnabled toggle', () => {
+    const store = emptyStore();
+    expect(store.isPluginDisabled('p')).toBe(false);
+    store.setPluginEnabled('p', false);
+    expect(store.isPluginDisabled('p')).toBe(true);
+    store.setPluginEnabled('p', true);
+    expect(store.isPluginDisabled('p')).toBe(false);
+  });
+
+  it('servicePreferences 增删', () => {
+    const store = emptyStore();
+    store.setServicePreference('llm', 'plugin-llm-openai');
+    expect(store.getServicePreferences().llm).toBe('plugin-llm-openai');
+    store.removeServicePreference('llm');
+    expect(store.getServicePreferences().llm).toBeUndefined();
+  });
+
+  it('provider 推送新快照即替换当前状态', () => {
+    const { store, push } = watched({ logLevel: 'info', plugins: {} });
+    expect(store.get('logLevel')).toBe('info');
+    push({ logLevel: 'debug', plugins: {} });
+    expect(store.get('logLevel')).toBe('debug');
+  });
+
+  it('推送的 JSON 带 __proto__ 不得改快照原型', () => {
+    const { store, push } = watched({ logLevel: 'error', plugins: {} });
+    push(poisonedSnapshot());
+    expectUnpoisoned(store.getAll());
+    expect(store.get('pollutedA6v' as never)).toBeUndefined();
+  });
+
+  it('构造期外来 JSON 的 __proto__ 不得改快照原型', () => {
+    expectUnpoisoned(createConfigStore(poisonedSnapshot()).getAll());
+  });
+
+  it('constructor / prototype 与 __proto__ 同一闸，不写入快照', () => {
+    const input = JSON.parse(
+      '{"name":"T","logLevel":"error","plugins":{},"constructor":{"prototype":{"polluted":"yes"}},"prototype":{"x":1}}',
+    ) as AalisConfig;
+    const snap = createConfigStore(input).getAll();
+    expect(Object.getPrototypeOf(snap)).toBe(Object.prototype);
+    expect(Object.hasOwn(snap, 'constructor')).toBe(false);
+    expect(Object.hasOwn(snap, 'prototype')).toBe(false);
+    expect(snap.constructor).toBe(Object);
+  });
+
+  it('persist() 兑现值表示是否交给了 provider 落盘：未注入 provider 或 provider 不提供 save 时立即兑现为 false', async () => {
+    await expect(emptyStore().persist(NO_NOTES)).resolves.toBe(false);
+    await expect(createConfigStore({}, { watch: () => () => {} }).persist(NO_NOTES)).resolves.toBe(false);
+    await expect(createConfigStore({}, { save: () => {} }).persist(NO_NOTES)).resolves.toBe(true);
+  });
+
+  it('persist()：同步 provider 抛错也以拒绝传出，不在调用点同步抛', async () => {
+    const store = createConfigStore(
+      {},
+      {
+        save: () => {
+          throw new Error('EROFS');
+        },
+      },
+    );
+    let pending: Promise<boolean> | undefined;
+    expect(() => {
+      pending = store.persist(NO_NOTES);
+    }).not.toThrow();
+    await expect(pending).rejects.toThrow('EROFS');
+  });
+
+  it('setPluginConfig 写入的值也过闸并拷贝：JSON 解出的 __proto__ / constructor 不进文档，调用方之后改它写不穿', () => {
+    const store = emptyStore();
+    const input = JSON.parse('{"a":1,"nested":{"k":1},"__proto__":{"polluted":true},"constructor":{"x":1}}');
+    store.setPluginConfig('p', input);
+    const stored = store.getPluginConfig('p') as Record<string, unknown>;
+    expect(Object.keys(stored).sort()).toEqual(['a', 'nested']);
+    expect(Object.getPrototypeOf(stored)).toBe(Object.prototype);
+    input.nested.k = 9;
+    expect(stored.nested).toEqual({ k: 1 });
+  });
+});
+
+describe('FsYamlConfigProvider（集成）', () => {
+  let cfg: TempConfigHandle;
+  afterEach(() => cfg?.cleanup());
+
+  it('从 YAML 加载配置树', () => {
+    cfg = tempConfig('logLevel: debug\nplugins:\n  myplug:\n    apikey: literal-secret\n');
+    const store = createConfigStore(cfg.config, cfg.provider);
+    expect(store.get('logLevel')).toBe('debug');
+    expect(store.getPluginConfig('myplug').apikey, '值原样加载，不做任何替换').toBe('literal-secret');
+  });
+
+  it('persist() 原样写回字符串值（密钥直接住在 config 里，不得被改写）', async () => {
+    cfg = tempConfig('logLevel: info\nplugins:\n  myplug:\n    token: sk-literal\n');
+    const store = createConfigStore(cfg.config, cfg.provider);
+    store.set('logLevel', 'debug');
+    await store.persist(NO_NOTES);
+    const written = readFileSync(cfg.path, 'utf-8');
+    expect(written).toMatch(/logLevel: debug/);
+    expect(written).toContain('sk-literal');
+  });
+
+  it('YAML 解析出的 __proto__ 自有键进文档时不得改原型', () => {
+    cfg = tempConfig('logLevel: error\nplugins: {}\n__proto__:\n  pollutedA6v: yes\n');
+    expect(
+      Object.getOwnPropertyNames(cfg.config).includes('__proto__'),
+      '本用例前提：YAML 把 __proto__ 解成自有键，与 JSON.parse 同类',
+    ).toBe(true);
+    const store = createConfigStore(cfg.config);
+    expectUnpoisoned(store.getAll());
+    expect(store.get('pollutedA6v' as never)).toBeUndefined();
+  });
+});
+
+describe('插件 id 走危险键闸', () => {
+  it('D2 setPluginConfig("__proto__") 抛错且不得改 plugins 原型', () => {
+    const store = emptyStore();
+    expectIllegalPluginId(() => store.setPluginConfig('__proto__', { injected: 1 }), '__proto__');
+    expect(Object.getPrototypeOf(store.getAll().plugins)).toBe(Object.prototype);
+    expect((store.getAll().plugins as { injected?: number }).injected).toBeUndefined();
+  });
+
+  it('D13 三危险键在按插件 id 取放的全部方法上都抛同一文案', () => {
+    const store = emptyStore();
+    for (const id of UNSAFE_IDS) {
+      expectIllegalPluginId(() => store.getPluginConfig(id), id);
+      expectIllegalPluginId(() => store.setPluginConfig(id, { x: 1 }), id);
+      expectIllegalPluginId(() => store.removePluginConfig(id), id);
+      expectIllegalPluginId(() => store.isPluginDisabled(id), id);
+      expectIllegalPluginId(() => store.setPluginEnabled(id, false), id);
+    }
+  });
+});
+
+describe('plugins 子树套闸并拷贝', () => {
+  it('D4 plugins 子树 JSON __proto__ 不得作为自有键留下，Object.assign 不得改目标原型', () => {
+    const poisoned = JSON.parse(
+      '{"name":"T","logLevel":"error","plugins":{"p":{"ok":1,"__proto__":{"pollutedS5p":"yes"}}}}',
+    );
+    const pc = createConfigStore(poisoned).getPluginConfig('p');
+    expect(Object.hasOwn(pc, '__proto__')).toBe(false);
+    expect(pc.ok).toBe(1);
+    const target: Record<string, unknown> = { keep: true };
+    Object.assign(target, pc);
+    expect(Object.getPrototypeOf(target)).toBe(Object.prototype);
+    expect((Object.getPrototypeOf(target) as { pollutedS5p?: string }).pollutedS5p).toBeUndefined();
+  });
+
+  it('plugins 子树是拷贝：改传入快照不得写穿文档', () => {
+    const input = JSON.parse('{"name":"T","logLevel":"error","plugins":{"p":{"ok":1,"nested":{"k":1}}}}') as {
+      name: string;
+      logLevel: string;
+      plugins: { p: { ok: number; nested: { k: number } } };
+    };
+    const store = createConfigStore(input);
+    input.plugins.p.ok = 9;
+    input.plugins.p.nested.k = 9;
+    expect(store.getPluginConfig('p')).toEqual({ ok: 1, nested: { k: 1 } });
+  });
+
+  it('plugins 字典上的危险键本身也被剥掉', () => {
+    const poisoned = JSON.parse(
+      '{"name":"T","logLevel":"error","plugins":{"keep":{"ok":1},"__proto__":{"injected":1},"constructor":{"x":1}}}',
+    );
+    const snap = createConfigStore(poisoned).getAll().plugins;
+    expect(Object.getPrototypeOf(snap)).toBe(Object.prototype);
+    expect(Object.hasOwn(snap, '__proto__')).toBe(false);
+    expect(Object.hasOwn(snap, 'constructor')).toBe(false);
+    expect(snap.keep).toEqual({ ok: 1 });
+  });
+});
+
+describe('字典读写不落原型链', () => {
+  it('getPluginConfig 对不存在的 id 返回空对象拷贝，不返回原型链值', () => {
+    const store = emptyStore();
+    const got = store.getPluginConfig('toString') as { leaked?: boolean };
+    expect(got).toEqual({});
+    expect(typeof got).not.toBe('function');
+    got.leaked = true;
+    expect(store.getPluginConfig('toString')).toEqual({});
+  });
+
+  it('servicePreferences 的 JSON 危险键与 set 危险键都不写入', () => {
+    const poisoned = JSON.parse(
+      '{"name":"T","logLevel":"error","plugins":{},"servicePreferences":{"llm":"a","__proto__":{"pollutedPref":"yes"},"constructor":"x"}}',
+    );
+    const store = createConfigStore(poisoned);
+    const prefs = store.getServicePreferences();
+    expect(Object.hasOwn(prefs, '__proto__')).toBe(false);
+    expect(Object.hasOwn(prefs, 'constructor')).toBe(false);
+    expect(prefs.llm).toBe('a');
+    expect(Object.getPrototypeOf(prefs)).toBe(Object.prototype);
+
+    store.setServicePreference('constructor', 'injected');
+    store.setServicePreference('prototype', 'injected');
+    store.setServicePreference('llm', 'plugin-llm');
+    expect(Object.hasOwn(store.getServicePreferences(), 'constructor')).toBe(false);
+    expect(store.getServicePreferences().llm).toBe('plugin-llm');
+  });
+
+  it('pluginServicePreferences 读入时危险键、不是字符串的偏好与空段都不收', () => {
+    const poisoned = JSON.parse(
+      '{"name":"T","logLevel":"error","plugins":{},"pluginServicePreferences":{"__proto__":{"llm":"x"},' +
+        '"a":{"llm":"b","constructor":"x","n":1},"empty":{}}}',
+    );
+    const byPlugin = createConfigStore(poisoned).getAll().pluginServicePreferences ?? {};
+    expect(byPlugin).toEqual({ a: { llm: 'b' } });
+    expect(Object.getPrototypeOf(byPlugin)).toBe(Object.prototype);
+  });
+});
+
+describe('watch', () => {
+  it('返回退订闭包；退订后 provider 侧也停表，可再次订阅', () => {
+    const base = { logLevel: 'error', plugins: {} };
+    let stopped = 0;
+    let push!: (next: AalisConfig) => void;
+    const store = createConfigStore(base, {
+      watch: onChange => {
+        push = onChange;
+        return () => {
+          stopped++;
+        };
+      },
+    });
+    const seen: number[] = [];
+    const off = store.watch(() => seen.push(1));
+    push({ ...base, logLevel: 'debug' });
+    expect(seen).toHaveLength(1);
+    expect(store.get('logLevel')).toBe('debug');
+    off();
+    expect(stopped).toBe(1);
+    expect(() => store.watch(() => {})).not.toThrow();
+  });
+
+  it('单订阅者：已有订阅时再 watch 抛错，不静默顶替', () => {
+    const store = emptyStore();
+    store.watch(() => {});
+    expect(() => store.watch(() => {})).toThrow('Only one config change subscriber is supported');
+  });
+});
+
+describe('host-config 的裁剪政策（installHostConfig 按配置同步选项填）', () => {
+  it('缺省与配置同步一样为裁剪；传 trimUnknownFields=false 即为 false', () => {
+    const policyOf = (opts?: { trimUnknownFields?: boolean }) => {
+      const app = new App({ logLevel: 'error' });
+      apps.push(app);
+      installHostConfig(app, emptyStore(), opts);
+      return app.bind({ hostConfig }).hostConfig.use.trimUnknownFields;
+    };
+    expect(policyOf()).toBe(true);
+    expect(policyOf({})).toBe(true);
+    expect(policyOf({ trimUnknownFields: false })).toBe(false);
+  });
+});
+
+describe('host-config 的 save 契约（installHostConfig 交给插件的那一份）', () => {
+  function capture() {
+    const errors: unknown[][] = [];
+    const warns: unknown[][] = [];
+    const infos: unknown[][] = [];
+    const logger: Logger = {
+      debug() {},
+      info: (...args: unknown[]) => void infos.push(args),
+      warn: (...args: unknown[]) => void warns.push(args),
+      error: (...args: unknown[]) => void errors.push(args),
+      child: () => logger,
+    };
+    return { errors, warns, infos, logger };
+  }
+  const docOf = (app: App) => app.bind({ hostConfig }).hostConfig.use;
+
+  it('异步 provider：等到真正落盘才返回', async () => {
+    let persisted = false;
+    const { app } = track(
+      hostedApp(
+        {},
+        {
+          provider: {
+            save: async () => {
+              await new Promise(r => setTimeout(r, 20));
+              persisted = true;
+            },
+          },
+        },
+      ),
+    );
+    await docOf(app).save();
+    expect(persisted, '返回时持久化必须已完成').toBe(true);
+  });
+
+  it('provider 拒绝 → save 拒绝，不静默吞掉', async () => {
+    const { app } = track(
+      hostedApp(
+        {},
+        {
+          provider: {
+            save: async () => {
+              throw new Error('disk full');
+            },
+          },
+        },
+      ),
+    );
+    await expect(docOf(app).save()).rejects.toThrow('disk full');
+  });
+
+  /** 进程里另一份 @aalis/api-host-config 的拒写类：类身份不同，名字相同 */
+  class ForeignCopyRefusedError extends Error {
+    override name = 'ConfigSaveRefusedError';
+  }
+
+  it.each([
+    ['本包的拒写类', ConfigSaveRefusedError],
+    ['另一份 api-host-config 的同名类', ForeignCopyRefusedError],
+  ] as const)('provider 拒写（盘上有尚未生效的外部修改，%s）：只记一行告警、不带栈，调用方仍拿到拒绝', async (_label, Refused) => {
+    const { errors, warns, logger } = capture();
+    const { app } = track(
+      hostedApp(
+        {},
+        {
+          logger,
+          provider: {
+            save: () => {
+              throw new Refused('配置文件有尚未生效的外部修改，为免覆盖已拒绝本次保存（/x/aalis.config.yaml）');
+            },
+          },
+        },
+      ),
+    );
+    await expect(docOf(app).save()).rejects.toBeInstanceOf(Refused);
+    await new Promise(r => setTimeout(r, 0));
+    expect(errors).toEqual([]);
+    expect(warns).toEqual([
+      ['配置未保存：配置文件有尚未生效的外部修改，为免覆盖已拒绝本次保存（/x/aalis.config.yaml）'],
+    ]);
+  });
+
+  it.each([
+    ['不注入 provider', undefined],
+    ['provider 只提供 watch', { watch: () => () => {} }],
+  ] as const)('宿主不持久化（%s）→ 立即完成，不记「配置已保存」', async (_label, provider) => {
+    const { infos, logger } = capture();
+    const { app } = track(hostedApp({}, { logger, provider }));
+    await expect(docOf(app).save()).resolves.toBeUndefined();
+    expect(infos.filter(([msg]) => msg === '配置已保存')).toEqual([]);
+  });
+
+  it('对照：provider 提供 save → 记「配置已保存」', async () => {
+    const { infos, logger } = capture();
+    const { app } = track(hostedApp({}, { logger, provider: { save: () => {} } }));
+    await docOf(app).save();
+    expect(infos.filter(([msg]) => msg === '配置已保存')).toEqual([['配置已保存']]);
+  });
+
+  it('不 await 也不 catch 的调用：同步 provider 抛错只记 error，不产生未处理拒绝', async () => {
+    const { errors, logger } = capture();
+    const { app } = track(
+      hostedApp(
+        {},
+        {
+          logger,
+          provider: {
+            save: () => {
+              throw new Error('EACCES');
+            },
+          },
+        },
+      ),
+    );
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      void docOf(app).save();
+      // unhandledRejection 在微任务排空后的下一轮才触发，等两轮宏任务
+      await new Promise(r => setTimeout(r, 0));
+      await new Promise(r => setTimeout(r, 0));
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+    expect(unhandled, '裸调的失败不得逃成未处理拒绝').toEqual([]);
+    expect(
+      errors.map(args => `${String(args[0])} ${String(args[1])}`),
+      '失败必须出声',
+    ).toEqual(['配置保存失败: Error: EACCES']);
+  });
+
+  it('交给插件的那一份不带宿主的 persist / watch / 密钥换算', () => {
+    const { app, store } = track(hostedApp());
+    // 看提供者交出的实例本身：业务句柄是转发句柄，列不出成员
+    const doc = app.bind({ services }).services.use.get(hostConfig) as unknown as Record<string, unknown>;
+    const hostOnly = [
+      'persist',
+      'watch',
+      'unwatch',
+      'hasSecretStore',
+      'resolvePluginConfig',
+      'splitPluginSecrets',
+      'commitSecrets',
+    ];
+    // 名单里的确实都是宿主文档上的成员：改名之后这条断言不至于空过
+    expect(hostOnly.filter(key => !(key in store))).toEqual([]);
+    expect(hostOnly.filter(key => key in doc)).toEqual([]);
+    expect(app.bind({ services }).services.use.inspect('host-config')).toMatchObject([
+      { contextId: 'root', exclusive: true },
+    ]);
+  });
+});
+
+describe('host-config 的读法交出复制品（installHostConfig 交给插件的那一份）', () => {
+  function world() {
+    const w = track(
+      hostedApp({
+        plugins: { p: { known: 1, nested: { k: 1 }, list: [{ a: 1 }] } },
+        disabledPlugins: ['q'],
+        servicePreferences: { 'zz-svc': 'a' },
+        pluginServicePreferences: { p: { 'zz-svc': 'b' } },
+        'zz-key': { v: 1, list: [1] },
+      }),
+    );
+    return { ...w, doc: w.app.bind({ hostConfig }).hostConfig.use, before: structuredClone(w.store.getAll()) };
+  }
+
+  it('getAll：改它（含嵌套）不影响文档', () => {
+    const { store, doc, before } = world();
+    const all = doc.getAll() as AalisConfig;
+    all.name = 'X';
+    all.plugins.p.known = 2;
+    (all.plugins.p.nested as { k: number }).k = 2;
+    all.disabledPlugins!.push('p');
+    all.servicePreferences!['zz-svc'] = 'z';
+    all.pluginServicePreferences!.p['zz-svc'] = 'z';
+    (all['zz-key'] as { list: number[] }).list.push(2);
+    expect(store.getAll()).toEqual(before);
+  });
+
+  it('getPluginConfig：改它（含嵌套）不影响文档', () => {
+    const { store, doc, before } = world();
+    const section = doc.getPluginConfig('p');
+    section.known = 2;
+    (section.nested as { k: number }).k = 2;
+    (section.list as Array<{ a: number }>)[0].a = 2;
+    expect(store.getAll()).toEqual(before);
+  });
+
+  it('get 与 getServicePreferences：改它们不影响文档', () => {
+    const { store, doc, before } = world();
+    (doc.get('zz-key') as { list: number[] }).list.push(2);
+    doc.get('plugins').p.known = 2;
+    doc.get('disabledPlugins')!.push('p');
+    doc.getServicePreferences()['zz-svc'] = 'z';
+    doc.getServicePreferences({ for: 'p' })['zz-svc'] = 'z';
+    expect(store.getAll()).toEqual(before);
+  });
+});
+
+describe('启动偏好与文档的边界', () => {
+  it('文档里的服务偏好在任何提供者上线前生效：后登记的低优先级提供者按偏好胜出', async () => {
+    const svc = defineService<{ id: string }>('cs-pref');
+    const { app } = track(hostedApp({ servicePreferences: { 'cs-pref': 'low' } }));
+    const seen: string[] = [];
+    await Promise.all(
+      [
+        definePlugin({
+          name: 'high',
+          uses: { provide },
+          apply: ({ provide }) => void provide.use(svc, { id: 'high' }, { priority: 10 }),
+        }),
+        definePlugin({ name: 'low', uses: { provide }, apply: ({ provide }) => void provide.use(svc, { id: 'low' }) }),
+        definePlugin({ name: 'consumer', uses: { svc }, apply: ({ svc }) => void seen.push(svc.use.id) }),
+      ].map(definition => app.plugin(definition)),
+    );
+    await pluginsSettled(app);
+    expect(seen).toEqual(['low']);
+  });
+
+  it('管理动作只改运行态：disable / enable / reload 之后文档与落盘次数都不变', async () => {
+    let saves = 0;
+    const { app, store } = track(
+      hostedApp(
+        { plugins: { p: { v: 1 } } },
+        {
+          provider: {
+            save: () => {
+              saves++;
+            },
+          },
+        },
+      ),
+    );
+    await registerFromDoc(app, store, definePlugin({ name: 'p', uses: { config }, apply() {} }));
+    const before = structuredClone(store.getAll());
+
+    expect(await app.plugins.disable('p')).toBe(true);
+    expect(app.plugins.getPlugin('p')?.state).toBe('disabled');
+    expect(await app.plugins.enable('p')).toBe(true);
+    expect(await app.plugins.reload('p', { config: { v: 2 } })).toBe(true);
+    expect(app.plugins.getPlugin('p')?.config).toEqual({ v: 2 });
+
+    expect(store.getAll()).toEqual(before);
+    expect(saves).toBe(0);
+  });
+
+  it('按文档登记时文档与实例配置互不别名：apply 就地改、事后改 entry.config 都不写进文档', async () => {
+    const { app, store } = track(hostedApp({ plugins: { 'probe-pkg:work': { tag: 'work', nested: { k: 1 } } } }));
+    const def = definePlugin({
+      name: 'probe-pkg',
+      reusable: true,
+      uses: { config },
+      apply({ config: pluginConfig }) {
+        (pluginConfig.use as Record<string, unknown>).mutatedByApply = true;
+      },
+    });
+    expect(await registerFromDoc(app, store, def, 'probe-pkg:work')).toBe(true);
+    expect(app.plugins.getPlugin('probe-pkg:work')?.state).toBe('active');
+    expect(
+      (store.getPluginConfig('probe-pkg:work') as { mutatedByApply?: boolean }).mutatedByApply,
+      'apply 就地改不得写进文档',
+    ).toBeUndefined();
+    const live = app.plugins.getPlugin('probe-pkg:work')?.config as Record<string, unknown>;
+    live.nested = { k: 999 };
+    expect(
+      (store.getPluginConfig('probe-pkg:work') as { nested?: { k: number } }).nested?.k,
+      '返回后改 entry.config 不得改文档',
+    ).toBe(1);
+  });
+});
+
+describe('插件配置段须为映射', () => {
+  // 「没给配置」在文件里有三种写法：不写这一段、写 {}、留空（YAML 解析成 null）。留空与整份文件为空同一规则，读入时就是 {}。
+  // 数组、字符串、数字是写错了：读入时报错点名那一段（启动失败，热重载搁置这次变更），不悄悄改形或换成默认值写回文件。
+  // 写入文档的入口（setPluginConfig、applyPluginConfig）同一条规则，免得写进去的坏段让下次启动失败
+  const wrong: Array<[string, unknown, string]> = [
+    ['数组', [1, 2], 'array'],
+    ['字符串', 'ab', 'string'],
+    ['数字', 5, 'number'],
+  ];
+  const written: Array<[string, unknown]> = [
+    ['数组', [1, 2]],
+    ['字符串', 'ab'],
+    ['数字', 5],
+    ['null', null],
+  ];
+
+  it('留空的插件段与留空的 plugins 读入即 {}', () => {
+    const store = createConfigStore({ logLevel: 'error', plugins: { a: null } } as never);
+    expect(store.getAll().plugins).toEqual({ a: {} });
+    expect(store.getPluginConfig('a')).toEqual({});
+    expect(createConfigStore({ logLevel: 'error', plugins: null } as never).getAll().plugins).toEqual({});
+  });
+
+  it.each(wrong)('插件段是%s：读入时报错点名那一段', (_, section, kind) => {
+    expect(() => createConfigStore({ logLevel: 'error', plugins: { a: section } } as never)).toThrow(
+      `配置文档里的 plugins.a 不是映射（得到 ${kind}）`,
+    );
+  });
+
+  it('plugins 本身是数组：读入时报错', () => {
+    expect(() => createConfigStore({ logLevel: 'error', plugins: [] } as never)).toThrow(
+      '配置文档里的 plugins 不是映射（得到 array）',
+    );
+  });
+
+  it('热重载推来的插件段是数组：处理器拒收，文档不动', () => {
+    const { store, push } = watched({ logLevel: 'error', plugins: { a: { v: 1 } } });
+    expect(() => push({ logLevel: 'error', plugins: { a: [1, 2] } } as never)).toThrow('plugins.a');
+    expect(store.getAll().plugins).toEqual({ a: { v: 1 } });
+  });
+
+  it.each(written)('host-config 的 setPluginConfig 收到%s：抛错，文档不动', (_, section) => {
+    const w = track(hostedApp({ plugins: { a: { v: 1 } } }));
+    const doc = w.app.bind({ hostConfig }).hostConfig.use;
+    expect(() => doc.setPluginConfig('a', section as Record<string, unknown>)).toThrow(
+      '插件 a 的配置须为映射，不能是 null、数组或标量',
+    );
+    expect(w.store.getPluginConfig('a')).toEqual({ v: 1 });
+  });
+
+  it.each(written)('host-config 的 applyPluginConfig 收到%s：拒绝，运行态与文档都不动', async (_, section) => {
+    const w = track(hostedApp({ plugins: { a: { v: 1 } } }));
+    await registerFromDoc(w.app, w.store, definePlugin({ name: 'a', apply() {} }));
+    const doc = w.app.bind({ hostConfig }).hostConfig.use;
+    await expect(doc.applyPluginConfig('a', section as Record<string, unknown>)).rejects.toThrow(
+      '插件 a 的配置须为映射，不能是 null、数组或标量',
+    );
+    expect(w.app.plugins.getPlugin('a')?.config).toEqual({ v: 1 });
+    expect(w.store.getPluginConfig('a')).toEqual({ v: 1 });
+  });
+});
+
+describe('disabledPlugins 须为字符串列表', () => {
+  // 停用名单是实例 id 的列表。留空（YAML 解析成 null）读入即 []；写成字符串、映射或列表里混了别的值是写错了，
+  // 与插件段不是映射同一处置：读入时报错点名（启动失败，热重载搁置这次变更）。照收的话，字符串按子串判停用
+  // （写 "@aalis/plugin-agent" 时 plugin-agent、agent 都算停用），启停开关与写成映射时的读取直接抛 TypeError
+  const doc = (disabledPlugins: unknown) => ({ logLevel: 'error', plugins: {}, disabledPlugins }) as never;
+
+  it('留空读入即 []，启停照常', () => {
+    const store = createConfigStore(doc(null));
+    expect(store.isPluginDisabled('a')).toBe(false);
+    store.setPluginEnabled('a', false);
+    expect(store.getAll().disabledPlugins).toEqual(['a']);
+  });
+
+  it.each([
+    ['字符串', '@aalis/plugin-agent', '配置文档里的 disabledPlugins 不是列表（得到 string）'],
+    ['映射', { a: 1 }, '配置文档里的 disabledPlugins 不是列表（得到 mapping）'],
+    ['混了数字的列表', ['a', 2], '配置文档里的 disabledPlugins[1] 不是字符串（得到 number）'],
+    ['有空项的列表', [null], '配置文档里的 disabledPlugins[0] 不是字符串（得到 empty）'],
+  ])('写成%s：读入时报错点名', (_, value, message) => {
+    expect(() => createConfigStore(doc(value))).toThrow(new Error(message));
+  });
+
+  it('热重载推来的 disabledPlugins 是字符串：处理器拒收，文档不动', () => {
+    const { store, push } = watched({ logLevel: 'error', plugins: {}, disabledPlugins: ['a'] });
+    expect(() => push(doc('a'))).toThrow('disabledPlugins');
+    expect(store.getAll().disabledPlugins).toEqual(['a']);
+    expect(store.isPluginDisabled('a')).toBe(true);
+  });
+});

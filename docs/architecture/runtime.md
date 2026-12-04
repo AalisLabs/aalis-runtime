@@ -1,0 +1,232 @@
+# @aalis/runtime —— 独立部署运行时（Node 宿主层）
+
+## 它是什么
+
+Aalis 把「内核」和「宿主」分开：
+
+- **`@aalis/core`** = **环境无关内核**。不碰 I/O、不读 `process.env`、不知道 node_modules，
+  插件定义与各实例配置由宿主登记时交来；宿主要换日志后端就经 `AppOptions` 注入 logger 或 logHub，日志时钟随 logger 注入（设计理念见 docs/core）。
+- **`@aalis/runtime`** = **Node 宿主层**。用 Node API 承担 core 刻意不做的几件事
+  （插件发现 / 配置文档 / 重启），并提供「一行启动」`startAalis`。
+
+core 是环境无关的逻辑，runtime 是承载它的 Node 实现。要在 Deno / 浏览器 / 嵌入环境中运行，
+**另写一个宿主包**实现同样契约即可，core 与各插件契约保持不变（忒修斯之船）。
+
+## Node 专属性 ≠ 包管理器
+
+- runtime 用 `node:fs / module / child_process / process` + 读 `node_modules`，所以它绑定的是
+  **Node.js 这个 JS 运行时**。
+- **与包管理器无关**：`npm` / `pnpm` / `yarn` 都能用——它们都产出 `node_modules`，runtime 从
+  **项目根**沿 `node_modules` 逐级上溯定位插件包（取真实路径），因此 **npm 扁平 / pnpm 隔离 /
+  monorepo 软链** 三种 `node_modules` 拓扑都自洽。
+- 区分轴：runtime 名字里的「node」指 **JS 运行时**（Node vs Deno vs 浏览器），不是包管理器
+  （npm/pnpm 都属 Node 生态）。将来若出现别的环境宿主，可加后缀（如 `@aalis/runtime-deno`）；
+  当前 `@aalis/runtime` = 默认/参考 Node 宿主。
+
+## 设施（exports）
+
+| 导出 | 作用 |
+|---|---|
+| `startAalis(opts?)` | **一行启动**：解析数据目录 → 读数据目录里的 `aalis.config.yaml` 与 `secrets.yaml` → 组装 `App` 并接上宿主路径与配置文档 → 挂 SIGINT/SIGTERM/SIGHUP 优雅退出（SIGHUP 即关掉所在的终端；stdout、stderr 写出错 EIO 或 EPIPE 时同样停机，respawn 出来的后代关掉终端时收不到 SIGHUP、靠这一条；写已挂断的终端出错不打断停机；SIGINT 开始停机时在 stderr 提示改按 Ctrl+\ 当场退出，SIGQUIT 不接）→ 从安装集的 `node_modules` 发现并登记已装插件，等该起的插件都起来过（没有正在初始化的插件）；另有进程级重生。返回 `App`。数据目录见「数据目录」一节，装配顺序见「startAalis 的装配顺序」。 |
+| `createNodeModulesPluginLoader(appDir)` | **独立部署**插件加载器：读安装集（绝对路径）`package.json` 的 `dependencies`+`optionalDependencies`，按 `@aalis/api-plugin-source` 的 `declaresPlugin`（**唯一标准：`keywords` 含 `aalis-plugin`**；契约 `aalis-api`/前端 `aalis-interface`/核心 `aalis-core`/工具链 `aalis-runtime`/工具库 `aalis-util` 因不带该词自然排除，无名前缀/service/subsystem 回退、无 marker 排除）发现并动态 import。包目录按 `node_modules` 逐级上溯定位，入口按 `import()` 的规则解析（`exports` 取 `"."` 的 import 条件目标，没有 `exports` 时按 `main`）。 |
+| `createFsPluginLoader(packagesDir)` | **monorepo 自托管**加载器：扫给定的 packages 目录（绝对路径，本仓库入口传 `<仓库>/packages`），复用同一 `aalis-plugin` 纯关键词正向门，入口与 node_modules 加载器同一份解析。 |
+| `createPluginDiscovery(app, loader, store, options?)` | 发现驱动（加载器的 `discover` / `load` / `reload` 各多收一个 `Logger`，由它交来 App 日志器下的 `loader` 子日志器）：`loadAll()` 发现并导入全部插件，按配置存储取各实例的配置（解析密钥引用后）与禁用标记（含 `name:suffix` 实例），逐个交给 `app.plugin`，返回时该起的插件都起来过了（没有正在初始化的插件）；`rescan()` 登记新出现的插件与配置里尚未注册的 `name:suffix` 实例，返回本次新登记的主实例名（插件名，即包名），即 `plugin-source` 服务的实现；`registerConfiguredInstances()` 只登记配置里尚未注册的 `name:suffix` 实例（模块取注册表里该模块在册实例的定义，主实例优先；主实例已卸载时取同模块其它在册实例的），供配置热重载调用。插件名即包名：定义的 `name` 与描述符名（包名）不同的包报错拒载；名字已登记的不再导入（宿主直接登记的另告警），同一轮发现到同名的两份只导入前一份，告警点名两处来源；`loaded(name)` 只看主实例，以 `name` 登记的主实例是经本驱动登记的回 `true`；`declaredProvides(name)` 回这个包的包清单声明要提供的服务，主实例在册看主实例、不在时看同一个包在册的后缀实例，没有在册的实例、或它不是经本驱动登记的回 `undefined`；`loadFailure(name)` 回这个包上一次导入没成的原因（导入抛错、入口不是插件定义、定义名与包名不同、备登记项时出错），每次导入这个包之前清掉；`reload(name)` 给已登记的包换代码：重新发现这个包、经加载器的 `reload` 导入新定义（加载器没有时退化为 `load`）、过 `options.prepare`，再让它在册的各实例一起以 `plugins.reload(id, { definition, config })` 重载，全部被接受回 `true`。后缀实例的模块定义取这一批新登记的，没有就取注册表里在册的。`options.prepare(definitions)` 每批（冷启动一批、每次热扫描一批）在交给 core 之前调用一次，传入这一批要登记的定义，返回其中准备好的；被拒载、跳过的定义不经过它（`startAalis` 在这里挂配置同步）。加载器契约 `PluginLoader`（`discover` / `load` / 可选 `reload`）与 `options` 的类型 `PluginDiscoveryOptions` 由本包导出。 |
+| `createFsYamlConfigProvider(configPath, logger)` | 文件系统 + YAML 配置 provider（`configPath` 为绝对路径，读写与监听中的告警记在 `logger` 上；返回 `{config, provider}`，交给 `createConfigStore`）。保存时重新生成文件：键上方的整行注释按交来的说明写，盘上那一份里各键的次序与写在行尾的注释留着，别的整行注释不保留；生成的文本与盘上相同时不重写。 |
+| `createFsSecretsProvider(secretsPath, logger)` | 文件系统 + YAML 密钥存储（`secretsPath` 为绝对路径，`startAalis` 传数据目录里的 `secrets.yaml`，告警记在 `logger` 上；返回 `{values, provider}`，作为 `createConfigStore` 的第三个参数）。读写、拒写与监听同配置文件；文件不存在时按空映射处理、第一次保存时建出；临时文件一律以 0600 创建。类型 `SecretProvider`、`SecretStoreInit` 由本包导出。 |
+| `parseHostArgs` / `resolveDataDir` / `derivePaths` / `isDataDirInitialized` / `initDataDir` | 数据目录的解析、路径派生与初始化，`startAalis` 用的就是这一套；参数有误时抛 `HostArgsError`（见「数据目录」）。 |
+| `createConfigStore(initial, provider?, secrets?)` | 配置文档：内存态加危险键闸，读写方法与 `HostConfig` 相同；落盘委托给 `provider.save`（不提供表示宿主不持久化，保存立即兑现、不写盘），外部变更经 `provider.watch` 接入。`secrets`（`{ values, provider? }`）是密钥存储：给了才把密钥字段拆进它、文档里只留引用，`resolvePluginConfig(id, schema)` 把文档形态解析成交给 core 的配置；落盘（`persist(notes)`）时先写密钥再写文档，连同各键的说明交给 `provider.save(config, notes)`；`notesChanged(notes)` 回答说明与上一次写成时用的是否不同（本进程还没写成过时为否）。密钥文件拒写之后，下一次密钥文件变更按文件核对。不给时密钥照旧以明文留在文档里。本身不碰文件。 |
+| `installHostConfig(app, store, opts?)` | 把文档作为 `host-config` 服务独占登记在根激活上，并应用文档里的服务偏好。`opts` 传交给配置同步的同一份，`host-config` 的 `trimUnknownFields` 据此声明宿主的裁剪政策（缺省为裁剪）。插件拿到的 `save()` 兑现即已落盘（宿主不持久化时立即兑现、不写盘），失败以拒绝传出并已记一笔日志（拒写记告警，其它记 error）；`applyPluginConfig` 在这里实现，插件拿到的 `setPluginConfig` 拒收密钥字段上的明文。须在登记任何插件之前调用。 |
+| `withPluginConfigSync(app, store, opts?)` | 加载政策：返回交给 `createPluginDiscovery` 的 `options`（`{ prepare }`）。发现驱动每批定下要登记的定义后、登记前，把 `configSchema` 派生的默认值深合并进文档，默认裁剪 schema 外字段，并把密钥字段上的明文移进密钥存储；这一批有改动、或带上这一批的定义之后各键的说明与上一次写盘用的不同（装进了新插件）就落盘一次（冷启动整批至多一次）。某个定义同步时抛错只记该条、不登记它。 |
+| `syncPluginDefaults` / `handleConfigChanged` / `installConfigHotReload` | 同一政策的其余入口，参数为 `(app, store, opts?)`，后两者在 `store` 之后另收发现驱动 `discovery`；`syncPluginDefaults` 与 `handleConfigChanged` 另收可选的尾参数 `previous`（变更前的文档，热重载时作拆密钥的基线，`installConfigHotReload` 自动传）。三者依次：为已登记实例补默认值并裁剪（在册而文档里没有配置段的后缀实例除外，它等着卸载，同步与重载都不碰）；处理外部变更（文件里已没有配置段的后缀实例卸载，其余实例解析后的配置与运行态有差异的经 `reload(id, { config })` 重建（禁用插件只换配置、保持禁用），新出现的后缀实例经 `discovery.registerConfiguredInstances()` 登记；这些动作一起发出、一起等）；接管变更监听：应用开始停机之后（`app.stopping`）到来的变更不再重载，监听在宿主根清理时摘掉。热重载里的同步在改了值、或各键的说明与上一次写盘用的不同（换了语言等）时落盘，手改只动了注释的不回写。 |
+| `describeConfig(app, store, batch?)` / `alignConfigFile(app, store)` | 配置文件里的说明。`describeConfig` 生成各键现在该写的说明（类型 `ConfigNotes`）：宿主设置取 `CORE_CONFIG_SCHEMA`，宿主自己记的四个键取本包字典，插件写进顶层的键取定义上的 `hostConfigKeys`，各插件段取定义的 `configSchema`（`batch` 是这一批定下要登记、还没登记的定义）；一行写成「标签：说明」，括注必填、密钥与文件里看不到的默认值，语言取 i18n 服务的宿主读者，没有 i18n 时按原文。`alignConfigFile` 按这时的说明落盘一次，生成的文本与盘上相同时不重写，拒写或写失败只记告警；`startAalis` 在加载完插件之后调它。 |
+| `createHostRestart(app, stop, strategy)` | `host-restart` 服务的实现（`@aalis/api-host-restart`）：受理一次重启请求，下一个微任务里把控制交给重启策略 `strategy.restart({ stop, rollback })`，停机与换新实例的时序由策略决定。`stop` 是宿主交来的停机函数，交回停完了没有；`startAalis` 交的是至多等 `stopTimeoutSeconds` 的那一个，到时还没停完的交回 false。只受理一次：已受理过的再调记 debug 后返回；未受理过而停机已开始时抛错；策略失败只记 error。 |
+| `createProcessRespawnStrategy({ name, appDir })` | 进程级重启策略（子进程重生；开发模式在安装集里找本地 tsx；打到终端的提示以 `[<name>]` 打头，`name` 是应用名）。可选的 `signal` 由宿主在因终止信号、输出断开或插件请求的关机（`host-shutdown`）发起停机时 abort：重启途中收到这些的，还没启动新进程就不再启动，已启动、还没报就绪的让它停下（给它的进程组发 SIGTERM；Windows 上是强制结束），进程由那次停机结束，不等新进程退出：它在后台停下，这期间还占着实例锁；回滚途中收到的，还原与重装照常做完（重装失败照旧以 1 退出），做完不再启动旧版，`startAalis` 的那次停机等策略返回才退出。交来的 `stop` 没停完（交回 false 或抛错）时，本进程里还有没关完的插件，不与新进程并存：等可选的 `beforeExit` 落定（`startAalis` 在这里把文件日志写完），启动新进程后当即退出，不等它报就绪，新进程起不来也不回滚；这时交给新进程的是可选的 `unstoppedEnv`、不是 `env`（实例锁不当场交出去，见下文「前台重启的交接」）。 |
+| `createServiceRestartStrategy(hooks)` / `SERVICE_RESTART_EXIT_CODE` | 服务形态的重启策略：停掉 App 后以 75 退出，由服务管理器重新启动进程（见「实例锁」的服务形态重启）。`hooks.name` 是应用名，打到终端的提示以 `[<name>]` 打头。`hooks.beforeExit` 在退出前等到落定（被拒时记一条、照样退出），`startAalis` 在这里把文件日志写完；`hooks.signal` 同上，退出之前 abort 了就不以 75 退出。 |
+
+两种重启都沿用原来的环境变量：前台重启的新进程继承当前进程的环境，服务形态由服务管理器按服务配置里的环境重新启动进程，都不重读 shell 的配置。改了环境变量要从改过的环境重新启动 Aalis：前台运行的先停掉，再从新开的终端启动；服务形态改了服务配置要让服务管理器重新载入（launchd 先 `bootout` 再 `bootstrap`，systemd 先 `daemon-reload` 再 `restart`）。这样重启不会丢掉启动时在命令前临时给的变量，也不与服务管理器给的环境冲突。
+
+`startAalis` 的 `opts`：`name`（应用给自己的名字，缺省 `Aalis`，见「应用名」）、`appDir`（安装集，即部署目录，绝对路径，必填；不传时在解析数据目录之前报错并以 2 退出；数据目录缺省在它下面）、`pluginLoader`、`consoleSink` / `fileLog`（默认开）、`argv`（默认 `process.argv.slice(2)`）、`configSync`。
+
+停机的等待上限是配置文档的顶层键 `stopTimeoutSeconds`（秒，默认 30，0 表示一直等），管理界面的系统设置里能改。终止信号、输出断开、插件请求的关机（`host-shutdown`）引起的停机与重启（`host-restart`）都至多等这么久，每次停机时现读，改了不用重启。core 不计时：一个插件的清理不返回，`App.stop()` 就一直不落定。到时记一条 error，点出还在关的插件与各自在等谁（`getStatus()` 的 `waitingFor`），然后照常写完日志、退出进程。重启的照常换新进程：服务形态的以 75 退出，进程重生的见上表 `createProcessRespawnStrategy` 一行。
+
+插件的初始化与关闭同样没有时限：core 一直等，不因为慢而拿下它。一个条目停在 `activating` 满 30 秒时，宿主记一条 warn 点出它；停在 `deactivating` 满 30 秒时同样记一条，写明它在等谁（对方还没关完，或还没交还挂在它服务上的跟随），或是它自己的初始化、撤回或清理没返回。同一次只记一条。停机期间不记：那时还没关完的由上面的停机上限报。时长从宿主经状态通知看到它进了这个状态算起，不随系统时间的调整变；状态通知是合并过的，两次通知之间离开又回到同一个状态的与前一次算同一次。
+
+文件日志写数据目录的 `logs/latest.log`，`fileLog: false` 关掉。启动时先轮转旧日志：上一轮的改名为
+`latest.1.log`（编号插在扩展名前），已有的依次后移，保留 5 份，更早的删除。每次守护进程启动都算一轮，
+`/restart`、市场更新引起的重启与更新失败后的回滚重启也各算一轮。轮转失败不影响启动：照旧覆盖写
+`latest.log`，并记一条告警写明原因。不接在原内容后面写，是因为一个文件只装一轮、seq 随文件位置单调递增，
+WebUI 的历史分页依赖这一点。运行中写不进去（磁盘满、目录被删）时记一条 error 点出日志文件与错误码，这期间的日志不在文件里；同一种失败只记一次。
+
+`startAalis` 在加载器导入定义后、Core 注册之前同步插件配置：从 `configSchema` 补齐默认值，
+默认裁剪未知字段，再让首次 `apply` 读取该配置。主实例与已配置的复用实例使用同一规则；
+`configSync.trimUnknownFields: false` 可保留未知字段。同一步把密钥字段上的明文移进 `secrets.yaml`、原处换成引用。首次加载批次合并为一次保存，后续市场
+重扫描也在激活前同步并保存。配置热重载（`aalis.config.yaml` 或 `secrets.yaml` 被外部修改）复用相同规则，通过 `reload(id, { config })` 重建有变更的插件（禁用插件只换配置、保持禁用，启用时按新配置激活），卸载文件里已没有配置段的后缀实例，并登记新出现的后缀实例。
+直接组装 `App` 的宿主仍自行决定配置政策；Core 不解释 schema，也不替运行中的实例改配置。
+
+## 应用名
+
+以本包为底座的另一个应用经 `startAalis({ name })` 给自己的名字，照给人看的样子写（如 `MyApp`），没给时是 `Aalis`。只许字母与数字、字母开头、32 个字符以内，不合法时报错并以 2 退出。这个名字有两种写法：
+
+- **显示名**是它原样的写法（`MyApp`），用在界面标题、横幅与对外自报的名字上；
+- **应用名**是它的小写（`myapp`），由应用名派生：
+  - 主配置文件名 `<应用名>.config.yaml`；
+  - 环境变量名的前缀 `<应用名的大写>_`：`<前缀>DATA`、`<前缀>PROFILE`，以及重启的两代进程之间用的 `<前缀>LOCK_HANDOFF`、`<前缀>LOCK_WAIT`；
+  - 日志的根 scope：App 的日志器是 `<应用名>`，插件的日志器是它的子日志器，宿主自己的是 `<应用名>:config`、`<应用名>:secrets`、`<应用名>:loader`、`<应用名>:runtime`；
+  - 日志装好之前打到终端的提示的前缀 `[<应用名>]`。
+
+插件经 `host-paths` 服务的 `displayName` 与 `name` 读到这两种写法。
+
+本文其余各处以缺省的 `aalis` 为例（`aalis.config.yaml`、`AALIS_DATA`）。启动日志里 `Aalis Runtime <版本>`、`Aalis Core <版本>` 两行报的是这两个包的版本，不随应用名变。
+
+## 数据目录
+
+数据目录装着一个实例的全部状态：配置、密钥、数据库、日志、人设卡、技能、默认工作区。它放在部署目录（安装集 `appDir`）里，不放在用户主目录下：一个部署的配置、数据与日志都在它自己的目录里。runtime 在启动时解析一次，之后不变；进程的 cwd 不带任何语义，`startAalis` 也不切换 cwd。覆盖顺序：
+
+1. 命令行 `--data <目录>`；
+2. 环境变量 `AALIS_DATA`；
+3. 部署目录下的 `data/`；给了 `--profile <名>` 或 `AALIS_PROFILE` 时是部署目录下的 `data-<名>/`（名字只能用小写字母、数字与连字符，以字母或数字开头，最长 32 个字符）。
+
+| 怎么启动 | 数据目录 |
+|---|---|
+| 脚手架生成的项目：`npm start` | `<项目目录>/data/` |
+| 本仓库：`pnpm dev`、`pnpm start` | `<仓库>/data/` |
+| 再加 `--profile <名>`（`npm start -- --profile <名>`、`pnpm dev --profile <名>`） | 部署目录下的 `data-<名>/` |
+| 加 `--data <目录>` 或设 `AALIS_DATA` | 那个目录 |
+
+部署目录下的 `data/` 与 `data-*/` 要写进 `.gitignore`，只认根上的（脚手架生成的与本仓库的都已写上）。它们在 git 工作树里，`git clean -x`（`-fdx`、`-fdX`）会连同数据目录一起删掉，部署目录里不要这样清理。
+
+`AALIS_DATA`、`AALIS_PROFILE` 设为空串时视同未设。profile 与 `--data` / `AALIS_DATA` 同时给出时报错退出，不静默挑一个。`--data` 与 `AALIS_DATA` 开头的 `~` 展开为用户主目录；命令行与环境变量里写的相对路径按启动时的 cwd 解析一次，之后全程用绝对路径。
+
+profile 只由 `--profile` 与 `AALIS_PROFILE` 给出：经 `--data` 或 `AALIS_DATA` 选中的数据目录没有 profile，不论它叫什么，插件按 profile 派生的名字（如 MongoDB 记忆库的库名）也按没有 profile 算，要固定就在插件配置里写明（如 memory-mongodb 的 `database`）。数据目录初始化之后，交给插件的路径取真实路径：符号链接、大小写与末尾分隔符不同的写法指向同一个目录时，插件拿到的是同一个字符串。
+
+数据目录没有初始化（里面没有 `aalis.config.yaml`）就拒绝启动，只提示怎样初始化，不会静默创建一个空的家。在启动命令里加上 `--init` 运行一次即可初始化：建目录（0700）、建宿主自己用的子目录（`logs`、`run`、`self`）、写空的 `secrets.yaml` 与默认的 `aalis.config.yaml`（0600），然后退出；主配置最后写，它是初始化的判据。默认配置只有日志级别与空的插件段，不写平台档，与 `npm create aalis` 生成的一致：工具分组哪一层都没设时，在本机（WebUI、终端）建的会话开全部分组，别的会话不开（plugin-tools 按根会话的创建来源判，见 [plugin-tools](https://aalis.acenyan.com/plugins/plugin-tools)）。插件段为空，不写语言列表：`--init` 不看系统语言，装了 `@aalis/plugin-i18n` 时按它的默认英文显示，要改在设置里改。目标目录已存在时，里面只能有 `--init` 自己会建的条目（上次初始化中途失败留下的：`logs`、`run`、`self`、`secrets.yaml`）与 macOS 的 `.DS_Store`，有其它内容（包括已初始化的数据目录里的 `aalis.config.yaml`，以及主配置不在了的数据目录里 `state` 这类放插件数据的目录）就拒绝，不覆盖任何文件；已有的 `secrets.yaml` 保留，权限收紧为 0600。
+
+启动命令只认宿主参数（`--data`、`--profile`、`--init`、`--service`），如 `node index.mjs --data <目录>`。`--` 跳过（`pnpm dev -- --init` 会把它原样传进来）；别的参数一律报错退出（退出码 2），不启动：带着不认识的参数照常启动，打错参数时就进了不该进的实例。经 `npm start` 启动时，额外参数要放在 `--` 之后才会传给入口：`npm start -- --data <目录>`、`npm start -- --init`。
+
+安装集（`appDir`）是放 `package.json` 与 `node_modules` 的目录，也就是部署目录，由入口显式传：脚手架生成的 `index.mjs` 传它所在的项目目录，本仓库的 `src/index.ts` 传仓库根。没有传自定义 `pluginLoader`、而 `<安装集>/package.json` 不存在时，`startAalis` 拒绝启动（exit 1），提示把入口文件所在的目录作为 `appDir` 传入。
+
+解析结果作为 `host-paths` 服务（`@aalis/api-host-paths`）独占登记在根上，插件要定位安装集或数据目录时在 `uses` 里声明它，不读 `process.cwd()`（有 architecture 守卫）。它只给出宿主自己用的各处：`--init` 建出它们，位置如下。
+
+```
+<数据目录>/
+  aalis.config.yaml            主配置，密钥字段只放引用
+  secrets.yaml                 密钥的值（0600）
+  logs/                        文件日志 latest.log
+  run/                         实例锁；WebUI 服务的运行文件 webui.json（本机客户端连接用的地址与凭据）
+  self/                        存下来就会自己生效的内容：人设、技能等，各插件按目录名分开（如 self/persona、self/skills）；self/plugins 归宿主，下面是数据目录里的插件包
+```
+
+数据目录下放插件数据的各处不归宿主：位置由提供存储的插件定，它激活时自己建。装着 `@aalis/plugin-storage-local` 时是：
+
+```
+<数据目录>/
+  state/                       实例状态：数据库、向量库、会话、附件、checkpoint、WebUI 凭据等
+  state/plugins/               各插件的私有数据
+  cache/                       缓存
+  tmp/                         临时文件
+  workspace/                   默认工作区：owner 本机默认工作区的真实文件夹；storage-local 缺省的 workspace 根指向它，触及的默认工作区取这个根
+  places/                      聊天窗口各自的文件夹（places/<平台段>/<类型段>/<目标段>/，各段由窗口键转义而来），是 storage-local 的内部根 places:/，触及向它要
+```
+
+插件经 `@aalis/plugin-storage-local` 的内部根访问这两组目录：`state/` 是 `data:/`，`state/plugins/` 是 `pluginData:/`，`tmp/`、`cache/`、`places/`、`logs/`、`self/` 分别是 `tmp:/`、`cache:/`、`places:/`、`logs:/`（`logs:/` 只读）、`self:/`；插件经 api-storage 的 `content` 取 `self:/<目录名>/`。内部根的位置不能配置；`run/` 不经存储访问：实例锁归 runtime，运行文件 `webui.json` 归 WebUI 服务（见 [plugin-webui-server 的「运行文件」](https://aalis.acenyan.com/plugins/plugin-webui-server#运行文件)）；`workspace/` 是没写 `path` 的用户根（`roots` 缺省时的 `workspace` 根）的位置。见 [plugin-storage-local](https://aalis.acenyan.com/plugins/plugin-storage-local)。
+
+`secrets.yaml` 是「键 → 值」的映射，存 schema 里 `secret: true` 的字段的值，`aalis.config.yaml` 里只写引用 `{ $secret: '<键>' }`。runtime 启动时读它并监听改动，把配置交给插件之前解析引用；直接写进 `aalis.config.yaml` 的明文在同步插件配置时被移进来；保存时先写它、再写主配置。引用的键不在里面时记一条错误，用 `parseConfig` 读配置的插件激活失败，诊断检查 `config.secrets` 也会报出。键名、写入与清理规则见 [运行态与配置文档](https://aalis.acenyan.com/core/config#密钥配置)。这两个文件由 runtime 负责读写：经 storage 读写 `secrets.yaml`、改写 `aalis.config.yaml` 都会被拒绝（见 [plugin-storage-local 的「宿主控制文件」](https://aalis.acenyan.com/plugins/plugin-storage-local#宿主控制文件)）。
+
+配置里写宿主文件路径的字段声明 `format: 'absolute-path'` 或 `'executable'`（见 `@aalis/schema-config`）：相对路径没有可靠的基准，一律不收。
+
+## 实例锁
+
+同一数据目录只许一个守护进程：没有锁时，手动在终端另行启动一个实例会与服务并存，每条消息回两遍。锁放在数据目录的 `run/` 里，文件名 `instance.<n>.lock`，代号 n 最大的那份是现行锁。
+
+- **取锁**：先把完整内容写进临时文件，再 link 成下一个代号。link 在目标已存在时原子失败，同一代号只有一个进程拿得到，读到的锁内容也总是完整的；所以数据目录所在的文件系统要支持硬链接（exFAT、部分 SMB 挂载不行，启动时一行报错退出）。link 成功后再看一遍更低的代号：还有活着的持有者就让出刚建的这一代并报占用，代号最低的活持有者胜出。确认之后删掉更低代号的旧文件。
+- **释放**：进程退出时删掉自己这一代，只在锁文件的内容仍是自己那份时才删，同名的锁可能已是别的实例的。
+- **判活**：锁里记 pid、本次开机的标识（Linux 的 boot_id、macOS 的 kern.bootsessionuuid）、pid 命名空间（Linux）、进程启动标识（Linux 是 `/proc/<pid>/stat` 的启动滴答数，其它 POSIX 是 UTC 下的 `ps -o lstart=`）与交接令牌的哈希。这些都与墙上时钟无关，NTP 步进时钟、夏令时回拨都不影响判断。开机标识不同判残留；同一次开机里 pid 命名空间不同（另一个容器共用这个数据目录）判不了，按占用处理；pid 不在、或启动标识不同（pid 被复用）判残留。SIGKILL 或服务管理器超时强杀留下的锁，下次启动时按残留接手。容器部署有一处例外：同一次开机里容器被强杀（SIGKILL、OOM）后重启，新进程在另一个 pid 命名空间里，仍按占用处理，要手动删掉报错里点名的锁文件。实例锁只在同一台主机内有效：两台主机经网络盘共用一个数据目录时开机标识不同，互相按残留接手，挡不住，不要这样部署。
+- **查不了启动标识的平台**：Windows 与没有 `ps` 的精简 Linux 镜像只看 pid。强杀留下的锁、pid 又恰好被别的进程占用时，启动会一直报占用；确认没有实例在运行时删掉报错里点名的锁文件即可。
+- **被占用**：打印占用者的 pid 与锁文件后以 1 退出，不碰正在用的日志。以 `--service` 启动（服务单元带上）时以 0 退出：配合 launchd 的 `KeepAlive={SuccessfulExit=false}`，不会每隔几秒被 launchd 重新启动、抢锁失败地循环。锁文件读不了（权限）时不猜它是残留，报错退出。
+- **前台重启的交接**：取锁时生成一个随机令牌，锁里只记它的哈希。`/restart` 与市场更新引起的前台重启，把令牌经环境变量 `AALIS_LOCK_HANDOFF` 交给新进程；新进程看到锁里的哈希对得上就接手，并立即把它从环境里删掉，不让插件启动的子进程与侧车继承。旧进程停机没停完的那次重启不交令牌：它里面还有没关完的插件，退出之前锁还是它的。这时设的是 `AALIS_LOCK_WAIT`，新进程等锁的持有者不在了再取锁，至多等 10 秒，到时还在就照锁被占着处理。
+- **服务形态的重启**：以 `--service` 运行时，`/restart` 与市场更新停掉 App 后以 75 退出，由服务管理器（launchd 的 KeepAlive、systemd 的 `Restart=on-failure`）启动新进程；输出断了（stdout、stderr 写出 EPIPE 或 EIO，如日志转发进程异常退出）同样停完以 75 退出；不自己启动新进程，否则它会脱离服务管理器的监管。服务形态下没有「新版启动失败就回滚」，市场更新照常退出并记一条说明。
+- **只有 `startAalis` 取锁**：自己组装 App 的宿主不经过这一步，需要时自行保证同一数据目录只启动一个实例。
+
+## startAalis 的装配顺序
+
+0. **数据目录与安装集**：解析数据目录（见「数据目录」），处理 `--init`，没初始化就退出；没传插件加载器而安装集里没有 `package.json` 时也退出。
+1. **实例锁**：取实例锁（见「实例锁」），被占用就退出。之后才装日志 sink、写日志：第二个实例不会把正在用的 `latest.log` 轮转走。
+2. **文档与密钥**：`createFsYamlConfigProvider(<数据目录>/aalis.config.yaml)` 读 YAML，`createFsSecretsProvider(<数据目录>/secrets.yaml)` 读密钥，`createConfigStore(config, provider, secrets)` 建配置文档。任一文件写坏或读不了时一行报错退出（exit 1），报错不含文件内容。
+3. **App**：`new App({ logLevel })`，随后记两行版本（先本包，后 core；core 不记版本），`logLevel` 取自文档，按 `CORE_CONFIG_SCHEMA` 判定、不合法的告警后交给 core 默认。接着接上对初始化或关闭迟迟不结束的插件的点名（见上文停机等待上限之后的一段），先于任何插件登记。
+4. **host-paths、host-logs、host-restart 与 host-config**：在根上独占提供 `host-paths`、`host-logs`（`createHostLogs`：历史读本轮的 `logs/latest.log`，实时接默认日志中枢）与 `host-restart`（`createHostRestart`，带 `--service` 时用服务形态的策略，否则用进程重生的策略）；然后 `installHostConfig(app, store, opts.configSync)`。文档里的服务偏好在全部提供者上线之前生效。
+5. **加载政策**：`withPluginConfigSync(app, store, opts.configSync)` 建配置同步。
+6. **发现**：`createPluginDiscovery(app, loader, store, <配置同步>)` 建发现驱动（加载器缺省 `createNodeModulesPluginLoader(<安装集>)`，后面接上数据目录的 `self/plugins`，见下面一节；配置同步经 `prepare` 挂上），`startAalis` 以它的 `rescan`、`loaded`、`declaredProvides`、`loadFailure` 与 `reload` 在根上独占提供 `plugin-source`；在 `loadAll()` 之前挂上终止信号与输出断开的处理器，并在根上独占提供走同一条停机的 `host-shutdown`，此后收到的都走完停机；`loadAll()` 整批登记全部插件，首批规范化结果在登记前落盘一次，返回时该起的插件都起来过了；加载期间已开始停机的，不再往下走（不向父进程回报、不接热重载）；否则 `alignConfigFile(app, store)` 把配置文件对齐到这时的说明。
+7. **热重载**：`installConfigHotReload(app, store, discovery, opts.configSync)`，文件里新出现的后缀实例经发现驱动登记；应用开始停机之后到来的变更不再重载，宿主根清理时摘掉监听。随后开始监听数据目录的 `self/plugins`（见下面一节），同样在宿主根清理时摘掉。
+
+## 两种部署模型（同一套契约，两个加载器）
+
+- **独立（纯 npm/pnpm）**：`npm create aalis@latest <dir>` 生成项目——`package.json` 含所选 @aalis 插件、
+  `index.mjs`（`startAalis({ appDir: <项目目录> })`）与数据目录 `data/`。
+  运行时 `createNodeModulesPluginLoader` 从项目的 `node_modules` 发现插件。
+- **monorepo 自托管**：本仓库自身，入口 `src/index.ts` 以仓库根为安装集，从 `@aalis/runtime` 引入
+  `createFsPluginLoader` 扫 `packages/`。`pnpm dev` 与从源码运行的实例都用仓库里的 `data/` 作数据目录（第一次先
+  `pnpm dev --init`）。FS 系列（`createFsPluginLoader` /
+  `createFsYamlConfigProvider` / `createProcessRespawnStrategy`）只在 `@aalis/runtime` 定义一处，
+  monorepo 与独立部署共用，无重复实现。
+
+## 数据目录里的插件包（`self/plugins`）
+
+`startAalis` 把加载器包一层：`<数据目录>/self/plugins/` 下每个真实的子目录是一个插件包，不经安装集，认法与别处相同
+（包清单的 `keywords` 含 `aalis-plugin`，入口按 `import()` 的规则解析）。目录不存在时启动时建出。
+
+- 发现时排在宿主的加载器交来的之后。同名的两份只加载前一份，所以装进安装集的包不会被这里同名的包顶掉。
+- 这里的包引 `@aalis/` 打头的包时解析到宿主那一份：依次从安装集目录、宿主的加载器发现的各插件包目录解析，第一个解析
+  得出的算数（契约包往往只是各插件的依赖，从安装集根上解析不到）。所以包自己不用装 `@aalis/*`，装了也用不到，进程里
+  仍只有宿主那一份；别的依赖装在包自己的文件夹里。
+- 只装真实路径落在这个目录里的模块：符号链接的子目录不收；入口、或这里的模块引的文件经符号链接落到目录之外的，导入失败并
+  写明落到了哪。写这个目录是受管的，链接指向的地方不是。Node 内置模块与宿主的 `@aalis/` 包不在此限。
+- 只支持 ES 模块。
+
+冷启动装载完之后宿主监听这个目录，变动静下来 300 毫秒后把目录里的插件包与已登记的对一遍，各遍依次做：
+
+| 目录里 | 做什么 |
+|---|---|
+| 新出现的包解析得出入口，名字没有登记 | 热扫描一次（与 `plugin-source` 的 `rescan` 相同），装载并激活 |
+| 包变了，登记着的就是这一份 | 重新导入这一个（与 `plugin-source` 的 `reload` 相同），它的各实例重启，停用着的只换不起 |
+| 包不在了（文件夹删了、包清单读不出、改了名字或不再带 `aalis-plugin`），登记着的是这一份 | 卸下这个名字在册的各实例，配置段留着 |
+| 文件夹在但入口解析不出（没构建完） | 不动，入口出来后再比 |
+| 名字被别处来的同名插件占着 | 不动 |
+
+- 「包变了」看的是包清单，加上入口文件所在目录里（不进 `node_modules`）每个文件的路径、修改时间与大小：入口在 `dist/` 里的包，
+  构建产物变了才算，改 `src/` 不算；入口就在包根的，整个包目录都算。
+- 开始监听时先与启动之初记下的样子对一遍，冷启动期间放进来或改了的不漏。
+- 装载、重新导入或卸下失败只记一条错误日志，之后的变动照常处理。开始停机之后不再对。
+
+## 怎么为别的环境写宿主
+
+core 的 `App` 构造只接收环境无关的选项（`logLevel` /
+`logHub` / `logger`，全部可省），插件发现、配置文档与重启都不经它注入。
+`startAalis` 只从配置文件读 `logLevel` 注入（改了要重启）。
+`@aalis/runtime` 的包入口会引入 Node 模块，非 Node 宿主不能直接复用，要用该环境的 API 自备以下几样：
+
+- **插件发现驱动**：取得插件定义（例：Deno 用 import map、无 node_modules；浏览器打包成静态插件表），
+  连同各实例的配置与禁用标记逐个交给 `app.plugin(definition, config?, instanceId?, { disabled? })`。
+  连着登记的各自起，依赖方等它 required 的服务有人发布之后再起，与登记的先后无关（见 [app.md](https://aalis.acenyan.com/core/app) 的 `app.plugin`）。`@aalis/plugin-events`、`@aalis/plugin-hooks` 与
+  `@aalis/plugin-contributions` 一并登记。
+- **配置文档**：core 只持运行态（各实例的配置、禁用态、服务偏好），文档的读写与落盘由宿主负责
+  （例：浏览器配置走 fetch / IndexedDB）。交给 core 的配置原样生效，schema 默认值要由宿主先深合并进去
+  （`withPluginConfigSync` 即此政策）；不能顶层浅合并，否则只写了半块的嵌套组会把默认值整块顶掉。
+  文档里的服务偏好经根绑定的 `services.use.prefer` 应用（全局偏好与给 `{ for }` 的本插件偏好），放在登记插件之前。schema 里 `secret: true` 的字段存在哪由宿主定：
+  Node 宿主存进 `secrets.yaml`、文档里只留引用，交给 core 之前解析回原值；不做这一层的宿主把值以明文留在文档里，
+  插件读取的方式不变。
+
+六项宿主服务都经根绑定 `app.bind({ provide })` 登记：
+
+- `hostPaths`（`@aalis/api-host-paths`）：数据目录与安装集的绝对路径。`@aalis/plugin-storage-local` 与
+  `@aalis/plugin-package-manager` 以 required 声明它，不提供时两者停在 pending；WebUI 以 `optional` 声明，
+  缺席时市场与系统组件接口返回 503，也发现不到前端。
+- `hostLogs`（`@aalis/api-host-logs`）：要让插件读日志流时提供（WebUI 的日志页以 `optional` 声明，缺席时日志历史接口返回 503、没有实时推送）。
+- `hostConfig`（`@aalis/api-host-config`）：要让管理类插件读写配置文档时提供。
+- `pluginSource`（`@aalis/api-plugin-source`）：能在运行中重新发现插件时提供。
+- `hostRestart`（`@aalis/api-host-restart`）：宿主能重启时提供（例：浏览器里「重启」改为重建实例）。不提供时 `/restart` 指令与 WebUI 的重启按钮回报失败，市场更新照常装好、回执写明不会自动重启。
+- `hostShutdown`（`@aalis/api-host-shutdown`）：插件能请宿主关机时提供。不提供时 `/shutdown` 指令回报失败。
+
+`hostPaths` 与 `hostConfig` 都要在登记任何插件之前就位，顺序为先提供 `hostPaths`，再 `installHostConfig`。
+后五项不提供时，以 `optional` 声明它们的插件自行降级：市场视同没有新插件，WebUI 读写配置文档与扫描插件的接口返回 503。
+
+在此之上再写一个等价的 `startXxx`。**core 与各插件契约不变**——这正是把 runtime 单独成包的目的。

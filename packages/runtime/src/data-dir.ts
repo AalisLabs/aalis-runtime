@@ -1,0 +1,218 @@
+import { chmodSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, normalize, resolve } from 'node:path';
+import { DATA_DIR_NAME, DEFAULT_APP_NAMES, envPrefix, type HostPaths } from '@aalis/api-host-paths';
+import { CORE_CONFIG_SCHEMA, defaultsFrom } from '@aalis/schema-config';
+import { stringify as stringifyYaml } from 'yaml';
+
+// ============================================================
+// 数据目录：解析、路径派生与初始化
+// ============================================================
+//
+// 数据目录装着一个实例的全部状态与密钥，只在这里解析，core 不参与。进程的 cwd 不带语义：
+// 唯一的例外是命令行与环境变量里写的相对路径，它们按启动时的 cwd 解析一次（那是用户在 shell 里的意图），
+// 之后全程只用绝对路径。
+
+/** 宿主件的路径参数必须是绝对路径：相对路径会按调用那一刻的 cwd 解析，而 cwd 不带语义 */
+export function assertAbsolute(what: string, p: string): void {
+  if (!isFullyAbsolute(p)) throw new Error(`${what} must be an absolute path: ${p}`);
+}
+
+/** profile 名既拼进 `data-<profile>`，也拼进数据库名：只许小写字母、数字与连字符，挡住 `../x` 这类跳出。 */
+const PROFILE_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+/**
+ * 宿主应用只给一个名字，照给人看的样子写。它的小写拼进主配置文件名、日志的 scope 与终端提示的前缀，大写拼进环境变量名
+ * （api-host-paths 的 envPrefix）：只许字母与数字、字母开头、32 个字符以内，也挡住 `../x` 这类跳出
+ */
+const APP_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9]{0,31}$/;
+
+/** 宿主应用给的名字的两种写法：原样是显示名，小写是应用名（{@link HostPaths} 的 displayName 与 name）。名字不合法时交回 undefined */
+export function nameForms(given: string): Pick<HostPaths, 'name' | 'displayName'> | undefined {
+  return APP_NAME_PATTERN.test(given) ? { name: given.toLowerCase(), displayName: given } : undefined;
+}
+
+const SECRETS_FILE = 'secrets.yaml';
+
+/**
+ * `--init` 只在空目录、或只有宿主自己的条目（上次初始化中途失败留下的）的目录里做。插件的数据所在的目录不在其列：
+ * 主配置不在而它们在，是一个用过的数据目录丢了主配置，不往上面铺默认配置
+ */
+const LAYOUT_ENTRIES: ReadonlySet<string> = new Set(['logs', 'run', 'self', SECRETS_FILE, '.DS_Store']);
+
+/**
+ * 绝对路径。Windows 上还要带盘符或 UNC 前缀：`\aalis` 这类按当前盘解析，仍然依赖 cwd。
+ */
+export function isFullyAbsolute(p: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'win32' ? /^(?:[A-Za-z]:[\\/]|\\\\)/.test(p) : isAbsolute(p);
+}
+
+/** 启动命令的输入有误（不认识的参数、参数缺值、profile 名不合法、来源冲突）：宿主据此一行报错退出。 */
+export class HostArgsError extends Error {
+  override name = 'HostArgsError';
+}
+
+/** 启动命令的参数。 */
+export interface HostArgs {
+  data?: string;
+  profile?: string;
+  /** `--init`：初始化数据目录后退出 */
+  init: boolean;
+  /** `--service`：由服务管理器启动进程；实例锁被占时按正常退出，免得被服务管理器反复重新启动 */
+  service: boolean;
+}
+
+/**
+ * 启动命令只认这几个参数：`--data <dir>`、`--data=<dir>`、`--profile`、`--init`、`--service`。`--` 跳过：`pnpm dev -- --init` 会把
+ * `--` 原样传进来。别的参数一律报错：带着不认识的参数照常启动，打错或写了改过名的参数时会落到缺省的数据目录上，进了不该进的实例。
+ */
+export function parseHostArgs(argv: readonly string[]): HostArgs {
+  const out: HostArgs = { init: false, service: false };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === '--') continue;
+    if (arg === '--init' || arg === '--service') {
+      out[arg === '--init' ? 'init' : 'service'] = true;
+      continue;
+    }
+    const m = /^--(data|profile)(?:=(.*))?$/.exec(arg);
+    if (!m) {
+      throw new HostArgsError(
+        `Unknown argument ${arg.split('=')[0]}: the start command takes --data, --profile, --init, --service`,
+      );
+    }
+    const key = m[1] as 'data' | 'profile';
+    const value = m[2] ?? argv[++i];
+    if (!value) throw new HostArgsError(`--${key} is missing a value`);
+    out[key] = value;
+  }
+  return out;
+}
+
+export interface ResolveDataDirInput {
+  /** 应用名：读哪两个环境变量由它定（前缀见 api-host-paths 的 envPrefix） */
+  name: string;
+  args: Pick<HostArgs, 'data' | 'profile'>;
+  env: Readonly<Record<string, string | undefined>>;
+  /** 部署目录（安装集），必须是绝对路径：没另行指定时数据目录在它下面 */
+  appDir: string;
+  /** 解析命令行与环境变量里相对路径的基准：启动时的 cwd。取不到（目录已被删除）时不给，只有遇到相对路径才需要它 */
+  cwd?: string;
+  /** 用户主目录：展开 `--data` 与环境变量里开头的 `~` */
+  userHome?: string;
+}
+
+/**
+ * 数据目录的覆盖顺序：`--data` → 环境变量 `<前缀>DATA` → 部署目录下的 `data/`；给了 `--profile` / `<前缀>PROFILE` 时是部署目录下的
+ * `data-<p>/`。前缀由应用名派生（`aalis` 的是 `AALIS_`）。数据目录不放在用户主目录下：一个部署的配置、数据与日志都在部署目录里。
+ * 指定了 profile、同时又有 `--data` 或 `<前缀>DATA` 时报错，不静默忽略 profile：以为进了测试实例、实际写进主实例，
+ * 是这类配置错误最坏的后果。profile 只由这两处给，经 `--data` 选中的目录不论叫什么都没有 profile。
+ */
+export function resolveDataDir(input: ResolveDataDirInput): { dir: string; profile?: string } {
+  const { name, args, env, appDir } = input;
+  // 部署目录是宿主代码给的值：写错了不论这次谁胜出都报，免得换一台没设环境变量的机器才暴露
+  if (!isFullyAbsolute(appDir)) throw new HostArgsError(`appDir must be an absolute path: ${appDir}`);
+  const dataEnv = `${envPrefix(name)}DATA`;
+  const profileEnv = `${envPrefix(name)}PROFILE`;
+  // 环境变量设成空串（`AALIS_DATA=` 用来清掉它）视同没设
+  const explicit = args.data ?? nonEmpty(env[dataEnv]);
+  const profile = args.profile ?? nonEmpty(env[profileEnv]);
+  if (explicit !== undefined && profile !== undefined) {
+    const dataSource = args.data !== undefined ? '--data' : dataEnv;
+    const profileSource = args.profile !== undefined ? '--profile' : profileEnv;
+    throw new HostArgsError(`Both ${dataSource} and ${profileSource} are set; use only one of them`);
+  }
+  if (explicit !== undefined) return { dir: toAbsolute(explicit, input.userHome ?? homedir(), input.cwd) };
+  if (profile === undefined) return { dir: join(normalize(appDir), DATA_DIR_NAME) };
+  if (!PROFILE_PATTERN.test(profile)) {
+    throw new HostArgsError(
+      `Invalid profile name "${profile}": use only lowercase letters, digits and hyphens, start with a letter or digit, and keep it within 32 characters`,
+    );
+  }
+  return { dir: join(normalize(appDir), `${DATA_DIR_NAME}-${profile}`), profile };
+}
+
+function nonEmpty(value: string | undefined): string | undefined {
+  return value === '' ? undefined : value;
+}
+
+/**
+ * 命令行与环境变量里的数据目录写法转成绝对路径。开头的 `~` 展开成用户主目录：`--data=~/x` 不经 shell 展开，
+ * launchd、systemd 与容器的环境变量也不展开，不处理就会在 cwd 下建出一个名叫 `~` 的目录。
+ */
+function toAbsolute(value: string, userHome: string, cwd: string | undefined): string {
+  if (value === '~') return userHome;
+  if (/^~[\\/]/.test(value)) return join(userHome, value.slice(2));
+  if (value.startsWith('~')) {
+    throw new HostArgsError(`"~user" paths are not supported; write an absolute path: ${value}`);
+  }
+  if (isFullyAbsolute(value)) return normalize(value);
+  if (cwd === undefined) {
+    throw new HostArgsError(
+      `The current directory no longer exists; write the data directory as an absolute path: ${value}`,
+    );
+  }
+  return resolve(cwd, value);
+}
+
+/**
+ * 由数据目录、安装集与应用名派生宿主自己用的各处路径；显示名原样带上，没给时是契约包的缺省显示名。
+ * 数据目录下放插件数据的各处不在这里：位置由提供存储的一方定
+ */
+export function derivePaths(
+  data: string,
+  app: string,
+  {
+    name,
+    displayName = DEFAULT_APP_NAMES.displayName,
+    profile,
+  }: { name: string; displayName?: string; profile?: string },
+): HostPaths {
+  // 冻结：同一个对象交给每个插件，任何一处改了它（例如改 app）都会把别的插件的装卸目录一起带偏
+  return Object.freeze({
+    name,
+    displayName,
+    data,
+    ...(profile !== undefined ? { profile } : {}),
+    app,
+    config: join(data, `${name}.config.yaml`),
+    secrets: join(data, SECRETS_FILE),
+    logs: join(data, 'logs'),
+    run: join(data, 'run'),
+    self: join(data, 'self'),
+  });
+}
+
+/** 初始化的判据：主配置文件存在。 */
+export function isDataDirInitialized(paths: HostPaths): boolean {
+  return existsSync(paths.config);
+}
+
+/**
+ * 建数据目录：目录 0700，写默认主配置与空的密钥文件（0600），建宿主自己用的子目录。主配置只有日志级别与空的插件段。
+ * 已初始化时拒绝，不覆盖任何文件。目录已存在时只接受空目录，或只有宿主自己条目的目录（上次初始化中途失败），
+ * 沿用并收紧为 0700：`--data ~ --init` 这类笔误不能把用户主目录改成 0700、再往里铺一层布局。
+ */
+export function initDataDir(paths: HostPaths): void {
+  if (isDataDirInitialized(paths)) throw new HostArgsError(`The data directory is already initialized: ${paths.data}`);
+  if (existsSync(paths.data)) {
+    const foreign = readdirSync(paths.data).filter(name => !LAYOUT_ENTRIES.has(name));
+    if (foreign.length > 0) {
+      const shown = foreign.slice(0, 3).join(', ') + (foreign.length > 3 ? ' and more' : '');
+      throw new HostArgsError(
+        `The directory is not empty (it contains ${shown}); cannot initialize a data directory here: ${paths.data}`,
+      );
+    }
+  }
+  mkdirSync(paths.data, { recursive: true, mode: 0o700 });
+  chmodSync(paths.data, 0o700);
+  for (const dir of [paths.logs, paths.run, paths.self]) mkdirSync(dir, { recursive: true });
+  // 密钥文件先建：主配置是初始化的判据，最后写，中途失败时下次仍能重新初始化
+  if (existsSync(paths.secrets)) chmodSync(paths.secrets, 0o600);
+  else writeFileSync(paths.secrets, '', { mode: 0o600, flag: 'wx' });
+  const { logLevel } = defaultsFrom(CORE_CONFIG_SCHEMA);
+  writeFileSync(paths.config, stringifyYaml({ logLevel, plugins: {} }), {
+    mode: 0o600,
+    flag: 'wx',
+  });
+}

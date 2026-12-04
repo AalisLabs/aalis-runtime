@@ -1,0 +1,12 @@
+node_modules
+dist/
+.vscode/
+.idea/
+.claude/
+.cursor/
+CLAUDE.md
+AGENTS.md
+*.log
+*.tsbuildinfo
+coverage/
+.DS_Store

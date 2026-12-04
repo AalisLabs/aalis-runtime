@@ -1,0 +1,187 @@
+# api-host-config — 宿主配置文档契约
+
+**包名**: `@aalis/api-host-config`  
+**源码**: `packages/api-host-config/src/index.ts`  
+**实现**: 宿主提供（Node 宿主为 `@aalis/runtime` 的 `installHostConfig`）
+
+## 概述
+
+配置文档记录「下次启动用什么」：插件配置、禁用名单、服务偏好与各域业务字段（如 authority 的 `owners`）。core 只持运行态（各实例的配置、禁用态、服务偏好），不读写配置文档；文档的读写与落盘由宿主负责。
+
+本包定义 `hostConfig` 描述符（服务名 `host-config`）、读写面 `HostConfig` 与配置文档类型 `AalisConfig`，不含实现。Node 宿主 `@aalis/runtime` 把 `aalis.config.yaml` 以本服务独占登记在根上；其他宿主要让插件读写文档，需自行 provide 本描述符。该服务由宿主而非插件提供，需要读写文档的插件（WebUI、市场、authority 等）在 `uses` 里显式声明，通常写成 `optional(hostConfig)`，宿主未提供时自行降级。
+
+## 配置文档类型
+
+```ts
+interface AalisConfig {
+  logLevel: string;
+  plugins: Record<string, Record<string, unknown>>;
+  /** 被禁用的插件实例 id；宿主登记插件时据此以禁用态登记 */
+  disabledPlugins?: string[];
+  /** 服务偏好：serviceName → preferred contextId；宿主启动时与配置热重载时应用到服务容器 */
+  servicePreferences?: Record<string, string>;
+  /** 本插件偏好：插件实例 id → (serviceName → preferred contextId)，只对那个插件生效；应用时机同 servicePreferences */
+  pluginServicePreferences?: Record<string, Record<string, string>>;
+  [key: string]: unknown;
+}
+```
+
+本包只声明宿主层字段。各域业务字段经 declaration merging 注入；`[key: string]: unknown` 兜底，未做 declaration merging 的插件也能读到自己的顶层字段（类型为 `unknown`）。
+
+```ts
+import type {} from '@aalis/api-host-config'; // declaration merging 锚点
+
+declare module '@aalis/api-host-config' {
+  interface AalisConfig {
+    myFeature?: { enabled: boolean };
+  }
+}
+```
+
+第一方的注入方如 `@aalis/api-authority`（`owners`、`deniedCapabilities` 等，见 [api-authority](https://aalis.acenyan.com/api/api-authority)）。
+
+### 顶层键的说明
+
+插件配置在 `plugins` 里，由各插件的 `configSchema` 说明。插件写进文档顶层的键没有 schema，由写它的插件在定义里声明说明，本包经 declaration merging 给插件定义加上 `hostConfigKeys`：
+
+```ts
+interface HostConfigKeyNote {
+  label: string | TextRef;
+  description?: string | TextRef;
+  /** 值是映射时，各子键的说明 */
+  fields?: Record<string, HostConfigKeyNote>;
+}
+
+definePlugin({
+  name: '@acme/plugin-example',
+  hostConfigKeys: {
+    myFeature: { label: '示例功能', description: '开关与参数', fields: { enabled: { label: '启用' } } },
+  },
+  apply() {},
+});
+```
+
+键名到说明。宿主拿它向人说明这些键，例如写配置文件时写在键的上方；文字对象按读者语言渲染。
+
+## 服务接口
+
+```ts
+interface HostConfig {
+  readonly trimUnknownFields?: boolean;
+  get<K extends keyof AalisConfig>(key: K): AalisConfig[K];
+  getAll(): Readonly<AalisConfig>;
+  set<K extends keyof AalisConfig>(key: K, value: AalisConfig[K]): void;
+  getPluginConfig<T extends Record<string, unknown> = Record<string, unknown>>(instanceId: string): T;
+  setPluginConfig(instanceId: string, config: Record<string, unknown>): void;
+  applyPluginConfig(instanceId: string, submitted: Record<string, unknown>): Promise<ApplyPluginConfigResult>;
+  removePluginConfig(instanceId: string): void; // 只改文档；落盘后不再被任何配置引用的密钥由宿主一并删掉
+  unreferencedSecrets(): string[]; // 密钥存储里没有被任何配置段引用的键，只有键名
+  removeSecret(key: string): void; // 删一个没有被引用的键，落盘后生效
+  isPluginDisabled(instanceId: string): boolean;
+  setPluginEnabled(instanceId: string, enabled: boolean): void;
+  getServicePreferences(scope?: { for?: string }): Record<string, string>;
+  setServicePreference(name: string, contextId: string, scope?: { for?: string }): void;
+  removeServicePreference(name: string, scope?: { for?: string }): void;
+  save(): Promise<void>;
+}
+
+type ApplyPluginConfigResult =
+  | { status: 'refused' }
+  | { status: 'applied'; reloaded: boolean; saveError?: unknown };
+```
+
+本接口读写的都是**文档形态**：schema 里 `secret: true` 的字段在文档里是引用 `{ $secret: '<键>' }`，值在宿主的密钥存储里（Node 宿主是数据目录的 `secrets.yaml`），宿主交给插件（运行态、`config` 服务）之前解析成原值。
+
+- `trimUnknownFields`：宿主的裁剪政策。为 `true` 时宿主同步插件配置会按 `configSchema` 删掉 schema 外字段，不声明时按 `true` 处理；替宿主写插件配置的管理面（如 WebUI 保存插件配置）按它决定裁不裁，与宿主同一政策。Node 宿主取 `startAalis({ configSync })` 的 `trimUnknownFields`，缺省为 `true`；别的宿主保留未知字段时 provide 本服务须填 `false`。
+- `set` 写一个顶层字段，只改文档。`plugins` 不能经它整块替换，宿主会抛错；改插件配置用 `applyPluginConfig` 或 `setPluginConfig`。
+- `getPluginConfig` 返回实例在文档里的配置，密钥字段上是引用、不是原值；插件要原值读自己的 `config`。
+- 读法（`get`、`getAll`、`getPluginConfig`、`getServicePreferences`）返回复制品，写方法存的也是入参的复制品：之后改这些对象都不影响文档，要改经写方法写回。
+- `setPluginConfig` 与 `applyPluginConfig` 收到的配置须是纯对象，`null`、数组、标量抛错，文档与运行态不动。
+- `setPluginConfig` 只写文档、不改运行态，只收文档形态：宿主有密钥存储、且查得到该实例的 schema 时，密钥字段上的非空明文（例如把 `config` 服务给的运行态原样写回）抛错，不让原值进文档。
+- `applyPluginConfig` 改一个实例的配置并让它生效，见下文[改插件配置](#改插件配置)。
+- `unreferencedSecrets` 列出密钥存储里没有被任何配置段引用的键，只有键名、不带值；没登记的实例留下的配置段里的引用照算，宿主没有密钥存储时为空。`removeSecret` 删其中一个：`save()` 之后由宿主从密钥存储里删掉，那时又被配置引用了的留着；键不在 `unreferencedSecrets()` 里（不在密钥存储里，或还被引用）时抛错。
+- 三个服务偏好方法的 `scope` 与 core 的 `services.prefer` 同形：给 `for`（插件实例 id）读写那个插件的本插件偏好（文档的 `pluginServicePreferences`），不给读写全局偏好（`servicePreferences`）。删掉一个插件的最后一条本插件偏好时，它那一段一并去掉。两种偏好的用法与什么时候不该设本插件偏好，见 [运行态与配置文档](https://aalis.acenyan.com/core/config#服务偏好)。
+- 其余写方法只改文档，不改运行态。
+- 按实例 id 取放的方法遇到 `__proto__` / `constructor` / `prototype` 这类 id 抛「插件 id 不合法」。
+- `save()` 持久化当前文档，宿主有密钥存储时先写密钥、再写文档。返回的 Promise 兑现时保存已完成（宿主不持久化时立即兑现、不写盘）；失败以拒绝传出，调用方应 `await`。配置源有尚未生效的外部修改而拒写时，拒绝原因是本包导出的 `ConfigSaveRefusedError`，调用方用本包的 `isConfigSaveRefused(err)` 把它与写入失败等其它原因区分（WebUI 前者回 409、后者回 500）。判据按错误的 `name` 判定，不用 `instanceof`：进程里装有两份本包时，宿主抛出的是它那份的类。失败时提供方已记一笔日志（拒写记告警，其它记 error）并把拒绝标记为已处理，不 `await` 的调用不会变成未处理拒绝。不保证并发保存的先后，也不负责与外部编辑合并。
+
+## 改插件配置
+
+`applyPluginConfig(instanceId, submitted)` 一步完成拆出密钥、更新运行态、写文档与落盘：
+
+1. 按实例的 schema 把 `submitted` 里密钥字段上的新值拆出来暂存，文档里换成引用；
+2. 已登记的实例经 `reload(id, { config })` 换上解析后的配置（解析结果与运行态相同、实例不在 `error` 态时不重启，正在关的也一样、不等它关完）；没登记的后缀实例按同模块已登记的定义登记（模块须声明 `reusable`），先写文档再登记，没登记上时撤回文档与暂存的密钥；
+3. 写文档、提交密钥；文档里引用了被改动的键的其他实例，按新值重新加载；
+4. 落盘（先密钥、后文档）。
+
+`submitted` 是文档形态，密钥字段上另可写新值：
+
+- 引用 `{ $secret: '<键>' }`：保持原值（写别的键即改为指向那个键）；
+- 非空明文：顶层与分组里的字段写进该实例当前文档在同一位置引用的那个键，键被别的配置共用时一并改到它们；那里没有引用时新建键。数组元素里的字段一律新建键（元素可能被重排或增删，按下标找到的可能是别的元素的键）；
+- `''`、空 map、空 list：不是密钥值，原样写进文档。
+
+新键是 `<实例 id>.<字段路径>`，数组元素里的字段路径不带下标，被占用时依次加 `-2`、`-3`。宿主没有密钥存储时不拆，值原样进文档。本次提交新引入的悬空引用（键不在密钥存储里、也不是这次写入的）被拒绝：抛错，运行态与文档都不动；提交前就悬空、原样带回的不拦。
+
+返回值：运行态不受理（停机中、等着卸载的后缀实例、要换配置而实例正在卸载，或新的后缀实例登记被拒）时为 `{ status: 'refused' }`，文档与密钥都不改。受理后为 `{ status: 'applied', reloaded, saveError? }`：`reloaded` 为 `false` 表示解析出的配置与运行态相同、实例不在 `error` 态，没有重启（可按会话覆盖的字段不进运行态，只改它们时不重启；正在关的同样不重启、不等它关完，初始化失败后回滚还没关完的也算正在关，关完显示 `error` 之后的保存才重试）；`saveError` 是落盘失败的原因（拒写用 `isConfigSaveRefused` 判定），此时改动已在运行态与文档里生效，只是没写进文件。实例 id 不合法、实例不存在且没有可用来新建它的同模块定义时抛错。
+
+## 变化通知
+
+```ts
+type HostConfigChange = { readonly instanceId: string } | { readonly document: true };
+// AalisEvents
+'host-config:changed': [change: HostConfigChange];
+```
+
+宿主配置文档在内存里确实被改了时由宿主发，别的插件不发：写方法改完、且改前改后确实不同时（写入相同的值不发；`setPluginEnabled` 不发，启停另有 `plugins` 服务的 `watch`），`applyPluginConfig` 受理且文档变了时（落盘失败也发），加载插件时补写了它的配置段之后，配置热重载换下文档之后。只改了一个实例的配置段时带它的 `instanceId`，其余带 `document`。不表示已落盘，也不保证恰好一次。会话设置、会话服务与 WebUI 据此重取。
+
+## 只读窄面 `ownHostConfig`
+
+```ts
+interface OwnHostConfig {
+  get(): Record<string, unknown>;   // 本实例在配置文档里的那一段（复制品，文档形态）；没有这一段时为空对象
+}
+const ownHostConfig: ServiceDescriptor;   // 与 hostConfig 同一个服务名，业务层只有 get
+```
+
+插件读自己那一段配置的文档形态时声明它（如 `document: optional(ownHostConfig)`），不必声明整份 `hostConfig`。会话设置的读取器经它取可按会话覆盖的字段的全局层。只供消费，写在 `uses` 里，不能拿去 provide。
+
+## 落盘失败的说法
+
+`saveFailureText(err, reconcile)` 给落盘失败的那一句（文字对象）：拒写（`isConfigSaveRefused`）说已在运行态生效、未写入配置文件，并按 `reconcile` 说之后怎样与文件对齐（`reload`：修好文件后按文件内容重载；`restart`：重启时以文件内容为准）；其余失败说写入失败、改动保留在文档里。WebUI 保存插件配置、会话设置写宿主文档的几层与会话协议的 `unsaved` 都用这一句。
+
+## 启停与偏好：运行态与文档分开写
+
+管理动作（`plugins.use.enable` / `disable`、`services.use.prefer`）只改运行态，不写文档；除 `applyPluginConfig` 外，`HostConfig` 的写方法只改文档，不改运行态。要让启停与服务偏好跨重启保留，调用方两边都写：先做管理动作，成功后写文档，再 `save()`。
+
+```ts
+import { hostConfig } from '@aalis/api-host-config';
+import { optional, pluginsService } from '@aalis/core';
+
+// uses: { plugins: pluginsService, doc: optional(hostConfig) }
+async function disablePersistently(id: string): Promise<boolean> {
+  if (!plugins.present || !(await plugins.use.disable(id))) return false; // 运行态
+  const store = doc.present ? doc.use : undefined;
+  if (store) {
+    store.setPluginEnabled(id, false); // 文档
+    await store.save();
+  }
+  return true;
+}
+```
+
+第一方的写法见 WebUI 的启停路由（`packages/plugin-webui-server/src/routes/plugins.ts`）。WebUI 的改配置与新建实例路由、mcp-client 的 `mcp_set_server_enabled` 工具（`packages/plugin-mcp-client/src/index.ts`）改配置，用的是 `applyPluginConfig`。
+
+## 第一方消费方
+
+| 插件 | 用途 | 宿主未提供时 |
+|---|---|---|
+| plugin-authority | 读 owners 等裁决字段；WebUI 权限页改动后落盘 | 激活失败（`apply` 内访问 `hostConfig.use` 的成员时抛 `ServiceUnavailableError`） |
+| plugin-webui-server | 全局配置、插件配置、启停、实例增删与服务偏好路由 | 读写文档的路由与服务偏好路由返回 503 |
+| plugin-mcp-client | `mcp_set_server_enabled` 经 `applyPluginConfig` 改配置并落盘 | 工具返回失败，不改运行态 |
+| plugin-package-manager | 卸载后清掉禁用标记，选了同时删除配置时删配置块 | 不整理 |
+| plugin-session-settings | 写全局层（插件配置与本插件偏好）、平台档与平台类型档（`sessionConfig`） | 这三层写不了，平台档与平台类型档为空 |
+
+## 相关
+
+- Node 宿主的装配（`createConfigStore`、`installHostConfig`、`withPluginConfigSync`）：[architecture/runtime](../architecture/runtime.md)
+- core 持有的运行态：[core/config](https://aalis.acenyan.com/core/config)

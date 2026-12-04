@@ -1,0 +1,264 @@
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { declaresPlugin, pluginDefinitionOf } from '@aalis/api-plugin-source';
+import type { Logger, PluginDefinition } from '@aalis/core';
+import { assertAbsolute } from './data-dir.js';
+import type { PluginDescriptor, PluginLoader } from './plugin-discovery.js';
+
+// ============================================================
+// NodeModulesPluginLoader —— 从 node_modules 解析并加载插件
+// ============================================================
+//
+// 独立部署（纯 npm 装 Aalis）用的加载器：不扫描 packages/ 目录，而是读项目
+// package.json 的 dependencies，逐个按 Node 的 ESM 解析规则（node_modules 上溯定位包目录、
+// 入口取 import 条件）找到已装的插件并 dynamic import。与 monorepo 的 createFsPluginLoader 是
+// 「两种部署模型的两个加载器」，非重复：前者扫目录，后者走 node 解析。
+//
+// 插件识别（纯正向关键词门）：@aalis/api-plugin-source 的 declaresPlugin，keywords 含 'aalis-plugin' 才收。
+// @aalis/core、各 *-api、webui-client、@aalis/runtime、各 util-* 与 express/yaml 等普通依赖都因不带 aalis-plugin
+// 而自然不被加载——无需 marker 特判或名前缀/service 回退。
+
+function readJson(path: string): Record<string, unknown> | null {
+  try {
+    return JSON.parse(readFileSync(path, 'utf-8')) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 从已导入模块取出定义，形状不对必须 warn（定义 name 与包名不一致由发现驱动拒载）。
+ * 判定本身在 `@aalis/api-plugin-source` 的 `pluginDefinitionOf`；两加载器共用本包装，告警文案只有这一份。
+ */
+export function loadPluginDefinition(ns: unknown, pkgName: string, logger: Logger): PluginDefinition | null {
+  const def = pluginDefinitionOf(ns);
+  if (!def) {
+    logger.warn(
+      `插件 "${pkgName}" 的入口没有默认导出插件定义，将被跳过——入口须 \`export default definePlugin({ … })\``,
+    );
+    return null;
+  }
+  return def;
+}
+
+/**
+ * 按 Node 的 node_modules 逐级上溯规则，找出从 `start` 目录解析到的包 `name` 的目录（realpath）。
+ * 只看目录布局、不走 exports，结果不受入口条件与 exports 是否开放 `./package.json` 影响；找不到返回 undefined。
+ */
+function packageDirFrom(start: string, name: string): string | undefined {
+  for (let dir = realpathSync(start); ; dir = dirname(dir)) {
+    const candidate = join(dir, 'node_modules', name);
+    if (existsSync(join(candidate, 'package.json'))) return realpathSync(candidate);
+    if (dirname(dir) === dir) return undefined;
+  }
+}
+
+/** import() 解析包入口时匹配的条件：Node 的默认条件，module-sync 随 require(esm) 启用 */
+const IMPORT_CONDITIONS = new Set([
+  'node',
+  'import',
+  'default',
+  ...(process.features.require_module ? ['module-sync'] : []),
+]);
+
+/** exports 目标按 import 条件取值：条件对象依键序、数组依次回退，目标须以 `./` 开头 */
+function exportTarget(target: unknown): string | undefined {
+  if (typeof target === 'string') return target.startsWith('./') ? target : undefined;
+  if (!target || typeof target !== 'object') return undefined;
+  const branches = Array.isArray(target)
+    ? target
+    : Object.entries(target).flatMap(([condition, value]) => (IMPORT_CONDITIONS.has(condition) ? [value] : []));
+  for (const branch of branches) {
+    const hit = exportTarget(branch);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+const isFile = (path: string): boolean => statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
+
+/**
+ * 包入口的绝对路径，与 import() 对包名解析到的是同一个文件：有 exports 时取 `"."` 的 import 条件目标；
+ * 没有时按 legacy main 规则依次试 main、main.js、main/index.js，最后 index.js。文件不存在返回 undefined。
+ */
+export function packageEntry(dir: string, meta: Record<string, unknown>): string | undefined {
+  const { exports, main } = meta;
+  if (exports !== undefined && exports !== null) {
+    // 键以 . 开头的是子路径表，取其中的 "."；否则 exports 本身就是 "." 的目标（字符串、数组或条件对象）
+    const subpaths =
+      typeof exports === 'object' && !Array.isArray(exports) && Object.keys(exports).some(k => k.startsWith('.'));
+    const target = exportTarget(subpaths ? (exports as Record<string, unknown>)['.'] : exports);
+    return target && isFile(join(dir, target)) ? join(dir, target) : undefined;
+  }
+  const guesses = typeof main === 'string' && main ? [main, `${main}.js`, join(main, 'index.js')] : [];
+  return [...guesses, 'index.js'].map(file => join(dir, file)).find(isFile);
+}
+
+/** 插件包的入口（{@link packageEntry}），解不出时 warn 点名、返回 undefined。两加载器共用，入口规则与告警只有这一份 */
+export function pluginEntry(
+  logger: Logger,
+  name: string,
+  dir: string,
+  meta: Record<string, unknown>,
+): string | undefined {
+  const entry = packageEntry(dir, meta);
+  if (!entry) {
+    logger.warn(
+      `插件 "${name}" 入口无法解析（exports 的 "." 没有 import 条件可用的目标，或入口文件不存在：main 写错、没有构建、产物未打进 files），跳过`,
+    );
+  }
+  return entry;
+}
+
+/**
+ * 宿主那份 @aalis/core：runtime 用它创建 App，从本文件所在目录按同一规则算一次。
+ * 算不到（如被打包内联、import.meta.url 不是文件 URL）为 undefined，检测随之跳过，不误报。
+ */
+export const HOST_CORE_DIR: string | undefined = (() => {
+  try {
+    return packageDirFrom(dirname(fileURLToPath(import.meta.url)), '@aalis/core');
+  } catch {
+    return undefined;
+  }
+})();
+
+/**
+ * 插件解析到的 @aalis/core 不是宿主那份时拒绝加载该插件（抛错），须在 import 插件之前调用。
+ *
+ * 依赖树允许同名包存在多份，两份 core 同处一个进程会让进程级身份分裂（默认日志中枢、
+ * instanceof 等）且不报任何错。最常见的来路是本地插件目录被装成符号链接：插件目录自带的
+ * devDependencies 里那份 core 成了它运行时解析到的那份。错误由宿主的插件发现（createPluginDiscovery
+ * 的 importAll）逐插件接住并记 error，其余插件照常加载。两加载器共用。
+ *
+ * @param hostCoreDir 宿主那份 core 的包目录（realpath）；undefined 时跳过
+ * @param pluginDir 插件包目录，即两加载器 discover 写进描述符的 `metadata.dir`；缺失时跳过
+ */
+function assertSameCore(hostCoreDir: string | undefined, pluginDir: unknown, pluginName: string): void {
+  if (!hostCoreDir || typeof pluginDir !== 'string') return;
+  const theirs = packageDirFrom(pluginDir, '@aalis/core');
+  if (!theirs || theirs === hostCoreDir) return;
+  const version = (dir: string) => String(readJson(join(dir, 'package.json'))?.version ?? '版本未知');
+  throw new Error(
+    `插件 "${pluginName}" 解析到另一份 @aalis/core（${version(theirs)}：${theirs}），` +
+      `宿主用的是 ${version(hostCoreDir)}：${hostCoreDir}。@aalis/core 只能装一份：` +
+      '插件应把 @aalis/core 写进 peerDependencies 而非 dependencies；本地目录安装改用 npm install --install-links 或 pnpm add file:；' +
+      '排查用 npm query "#@aalis/core" / pnpm why @aalis/core',
+  );
+}
+
+/** 重新导入的模块地址上带的查询参数，值是代号 */
+const GENERATION = 'reload';
+
+/** 每次重新导入开的一代：代号 → 包目录的地址（以 / 结尾）。只增不减：ES 模块卸不掉，换下的一代留在进程里 */
+const generations = new Map<string, string>();
+
+/**
+ * 给包开新的一代，交回带代号的入口地址。模块解析钩子在第一次开代时登记：发起导入的模块带着某一代的代号、解析结果又落在
+ * 这一代的包目录里时，给结果带上同一个代号。于是这一代从入口起、包目录里的 ES 模块（含嵌在里面的 node_modules）
+ * 全部重新求值，读的是盘上现在的文件；包目录之外的依赖照常解析，全进程仍只有一份。
+ *
+ * @param dir 包目录；解析结果是解开符号链接之后的地址，所以取它的真实路径
+ */
+function freshEntry(entry: string, dir: string): string {
+  if (generations.size === 0) {
+    registerHooks({
+      resolve(specifier, context, nextResolve) {
+        const result = nextResolve(specifier, context);
+        const generation = context.parentURL ? new URL(context.parentURL).searchParams.get(GENERATION) : null;
+        if (generation === null) return result;
+        const root = generations.get(generation);
+        if (!root || !result.url.startsWith(root)) return result;
+        const url = new URL(result.url);
+        url.searchParams.set(GENERATION, generation);
+        return { ...result, url: url.href };
+      },
+    });
+  }
+  const generation = String(generations.size + 1);
+  generations.set(generation, `${pathToFileURL(realpathSync(dir)).href}/`);
+  const url = pathToFileURL(entry);
+  url.searchParams.set(GENERATION, generation);
+  return url.href;
+}
+
+/**
+ * 两加载器共用的 load / reload：先经 {@link assertSameCore} 核对 core 是宿主那份，再动态 import 入口并取出定义。
+ * `fresh`（reload）时经 {@link freshEntry} 导入：包可能在本进程导入过，按原地址再导入拿到的是缓存里的旧模块。
+ * 包目录由两加载器的 discover 写在描述符的 `metadata.dir`
+ */
+export async function importPluginDefinition(
+  desc: PluginDescriptor,
+  hostCoreDir: string | undefined,
+  logger: Logger,
+  fresh: boolean,
+): Promise<PluginDefinition | null> {
+  const dir = desc.metadata?.dir;
+  assertSameCore(hostCoreDir, dir, desc.name);
+  const url = fresh ? freshEntry(desc.source, dir as string) : pathToFileURL(desc.source).href;
+  return loadPluginDefinition(await import(url), desc.name, logger);
+}
+
+/**
+ * 疑似插件缺关键词是「装了没反应」死门族之首：peer 依赖 core 却不带任何
+ * aalis-* 类型词（契约/前端/工具库各有其词，带了即非误漏）。两加载器共用。
+ */
+export function warnLikelyPluginMissingKeyword(logger: Logger, name: string, meta: Record<string, unknown>): void {
+  const peers = { ...(meta.peerDependencies as object), ...(meta.dependencies as object) };
+  const keywords = Array.isArray(meta.keywords) ? (meta.keywords as string[]) : [];
+  if ('@aalis/core' in peers && !keywords.some(k => k.startsWith('aalis-'))) {
+    logger.warn(`依赖 "${name}" 疑似 Aalis 插件但 keywords 缺 "aalis-plugin"，不会被加载——若确为插件请补关键词`);
+  }
+}
+
+/**
+ * 创建一个从项目 node_modules 解析插件的 PluginLoader。
+ *
+ * @param projectDir 安装集目录（含 package.json 与 node_modules）的绝对路径
+ * @param opts.hostCoreDir 宿主那份 @aalis/core 的包目录，默认 {@link HOST_CORE_DIR}；插件解析到的 core 与它不同即拒绝加载
+ *
+ * - `discover()`：读 projectDir/package.json 的 dependencies + optionalDependencies，
+ *   按 node_modules 上溯定位每个依赖的包目录并读其 package.json，按 declaresPlugin 过滤出插件；入口见 {@link pluginEntry}。
+ * - `load()`：先经 {@link assertSameCore} 核对 core 是宿主那份，再用 `pathToFileURL(entry).href` 动态 import。
+ * - `reload()`：包目录里的 ES 模块整份重新导入（见 {@link importPluginDefinition}）。
+ */
+export function createNodeModulesPluginLoader(projectDir: string, opts: { hostCoreDir?: string } = {}): PluginLoader {
+  assertAbsolute('Install directory', projectDir);
+  const root = projectDir;
+  const hostCoreDir = opts.hostCoreDir === undefined ? HOST_CORE_DIR : realpathSync(opts.hostCoreDir);
+
+  return {
+    async discover(logger): Promise<PluginDescriptor[]> {
+      const rootPkg = readJson(resolve(root, 'package.json'));
+      if (!rootPkg) {
+        logger.warn(`安装集 ${root} 里没有可读的 package.json，没有可加载的插件`);
+        return [];
+      }
+      const deps = {
+        ...((rootPkg.dependencies as Record<string, string>) ?? {}),
+        ...((rootPkg.optionalDependencies as Record<string, string>) ?? {}),
+      };
+
+      const discovered: PluginDescriptor[] = [];
+      for (const dep of Object.keys(deps)) {
+        // 未安装保持安静
+        const dir = packageDirFrom(root, dep);
+        if (!dir) continue;
+        const meta = readJson(join(dir, 'package.json'));
+        if (!meta) continue;
+        if (!declaresPlugin(meta)) {
+          warnLikelyPluginMissingKeyword(logger, dep, meta);
+          continue;
+        }
+        const entry = pluginEntry(logger, dep, dir, meta);
+        if (!entry) continue;
+        discovered.push({ name: (meta.name as string) ?? dep, source: entry, manifest: meta, metadata: { dir } });
+      }
+      return discovered;
+    },
+
+    load: (desc, logger) => importPluginDefinition(desc, hostCoreDir, logger, false),
+    reload: (desc, logger) => importPluginDefinition(desc, hostCoreDir, logger, true),
+  };
+}
