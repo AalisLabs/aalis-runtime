@@ -1,13 +1,21 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, normalize } from 'node:path';
-import { describeUnmet, servicesBySeat, unmetDependencies } from '@aalis/api-doctor';
 import { hostLogs } from '@aalis/api-host-logs';
 import { DEFAULT_APP_NAMES, envPrefix, hostPaths } from '@aalis/api-host-paths';
 import { hostRestart } from '@aalis/api-host-restart';
 import { hostShutdown } from '@aalis/api-host-shutdown';
 import { pluginSource } from '@aalis/api-plugin-source';
-import { App, DefaultLogger, LogHub, type LogLevel, provide, services } from '@aalis/core';
+import {
+  App,
+  DefaultLogger,
+  LogHub,
+  type LogLevel,
+  type PluginStatusEntry,
+  provide,
+  type ServiceInfo,
+  services,
+} from '@aalis/core';
 import {
   CORE_CONFIG_SCHEMA,
   CORE_RESTART_KEYS,
@@ -37,6 +45,7 @@ import { appendCrashLog, type FileLoggerHandle, setupFileLogger } from './file-l
 import { createHostLogs } from './host-logs.js';
 import { acquireInstanceLock } from './instance-lock.js';
 import { createNodeModulesPluginLoader } from './node-modules-loader.js';
+import { attachPluginDirectory, withPluginDirectories } from './plugin-directories.js';
 import { createPluginDiscovery, type PluginLoader } from './plugin-discovery.js';
 import {
   createFsSecretsProvider,
@@ -47,20 +56,19 @@ import {
   READY_MESSAGE,
   SERVICE_RESTART_EXIT_CODE,
 } from './providers.js';
-import { watchSelfPlugins, withSelfPlugins } from './self-plugins.js';
 import { reportSlowPlugins } from './slow-plugins.js';
 import { stopWithin } from './stop.js';
 
 // ============================================================
-// startAalis —— Node 宿主一行启动（独立部署与 monorepo 自托管共用）
+// start —— Node 宿主一行启动（独立部署与 monorepo 自托管共用）
 // ============================================================
 //
 // 独立部署（scaffold 生成的 index.mjs）：
-//   import { startAalis } from '@aalis/runtime';
-//   startAalis({ appDir: here });   // 从 node_modules 加载插件 + 默认开控制台/文件日志，数据目录缺省是 here/data
+//   import { start } from '@aalis/runtime';
+//   start({ appDir: here });   // 从 node_modules 加载插件 + 默认开控制台/文件日志，数据目录缺省是 here/data
 //
 // monorepo 自托管（src/index.ts）传仓库根与 monorepo 风味的加载器：
-//   startAalis({ appDir, pluginLoader: createFsPluginLoader(join(appDir, 'packages')) });
+//   start({ appDir, pluginLoader: createFsPluginLoader(join(appDir, 'packages')) });
 //
 // 命令行只认宿主参数（`--data`、`--profile`、`--init`、`--service`），用来定数据目录与运行形态；出现别的参数报错退出（exit 2），
 // 不启动。宿主自己解析命令行时传 `argv: []` 或显式数组。
@@ -69,9 +77,9 @@ import { stopWithin } from './stop.js';
 //
 // 宿主的「I/O 那一层」（日志 sink）全在本包，core 只产生 LogEntry。
 
-const APP_DIR_EXAMPLE = 'startAalis({ appDir: dirname(fileURLToPath(import.meta.url)) })';
+const APP_DIR_EXAMPLE = 'start({ appDir: dirname(fileURLToPath(import.meta.url)) })';
 
-export interface StartAalisOptions {
+export interface StartOptions {
   /**
    * 以本包为底座的另一个应用给自己的名字，照给人看的样子写（如 `MyApp`），缺省 `Aalis`。只许字母与数字、字母开头、32 个字符以内，
    * 不合法时报错退出。它原样是显示名，用在界面标题、横幅与对外自报的名字上；它的小写是应用名，由应用名派生的有：主配置文件名
@@ -129,10 +137,34 @@ export function versionLine(label: string, pkg: string, manifest: string): strin
 }
 
 /**
+ * 仍是 pending 的插件各自 required、此刻却没有提供者的服务（插件实例 id → 服务名，按声明的先后）；都有提供者的不在结果里。
+ * 提供者只认宿主的根（登记方为空串）与在运行、在激活的插件登记的条目，被定下要关的插件还登记着的不算：与内核判一条登记
+ * 起不起得来同一口径。只给出内核的事实，为什么没有（提供它的插件失败、停用、没装）不追
+ */
+export function unprovidedServices(
+  status: readonly Pick<PluginStatusEntry, 'instanceId' | 'state' | 'uses'>[],
+  registry: { inspect(service: string): ReadonlyArray<Pick<ServiceInfo, 'seat'>> },
+): Map<string, string[]> {
+  const live = new Set([
+    '',
+    ...status.filter(p => p.state === 'active' || p.state === 'activating').map(p => p.instanceId),
+  ]);
+  const unprovided = new Map<string, string[]>();
+  for (const { instanceId, state, uses } of status) {
+    if (state !== 'pending') continue;
+    const missing = uses
+      .filter(u => u.kind === 'required' && !registry.inspect(u.service).some(entry => live.has(entry.seat)))
+      .map(u => u.service);
+    if (missing.length > 0) unprovided.set(instanceId, missing);
+  }
+  return unprovided;
+}
+
+/**
  * 启动一个 Aalis 实例：YAML 配置 + 插件加载 + 进程级重启 + 日志/终端宿主件。
  * 返回已启动的 App（便于测试或进一步操作）。
  */
-export async function startAalis(opts: StartAalisOptions): Promise<App> {
+export async function start(opts: StartOptions): Promise<App> {
   // 两条输出流先在这里建好：macOS 上终端挂断之后首次取 process.stdout / process.stderr 会卡住（建流时重新打开已挂断的终端设备，
   // 一直等不到），停机路径（下面的 SIGHUP 与写出错）要用到它们。不靠哪个依赖在载入时碰巧把它们建好
   const outputs = [process.stdout, process.stderr];
@@ -150,7 +182,7 @@ export async function startAalis(opts: StartAalisOptions): Promise<App> {
   // JS 入口可能一个参数都不传：在动数据目录之前停下，不落到缺省的数据目录
   if (typeof opts?.appDir !== 'string') {
     console.error(
-      `${tag} startAalis is missing appDir: pass the directory of the entry file as appDir, for example ${APP_DIR_EXAMPLE}.`,
+      `${tag} start() is missing appDir: pass the directory of the entry file as appDir, for example ${APP_DIR_EXAMPLE}.`,
     );
     process.exit(2);
   }
@@ -345,7 +377,6 @@ export async function startAalis(opts: StartAalisOptions): Promise<App> {
     ? createServiceRestartStrategy({ name, signal: terminating.signal, beforeExit: flushLogs })
     : createProcessRespawnStrategy({
         name,
-        appDir: paths.app,
         cwd: startCwd ?? paths.data,
         env: { [handoffEnv]: instanceLock.handoffToken },
         unstoppedEnv: { [waitEnv]: '1' },
@@ -365,12 +396,8 @@ export async function startAalis(opts: StartAalisOptions): Promise<App> {
     { exclusive: true },
   );
   installHostConfig(app, store, opts.configSync);
-  // 数据目录 self/plugins 下的插件包接在宿主的加载器之后
-  const loader = withSelfPlugins(
-    opts.pluginLoader ?? createNodeModulesPluginLoader(paths.app),
-    join(paths.self, 'plugins'),
-    paths.app,
-  );
+  // 安装集之外的插件目录经 plugin-source 的 addDirectory 接在宿主的加载器之后
+  const loader = withPluginDirectories(opts.pluginLoader ?? createNodeModulesPluginLoader(paths.app), paths.app);
   // 默认值从 configSchema 派生（唯一声明来源），发现驱动每批定下要登记的定义后、登记前深合并进文档；登记时原样交给 core
   const discovery = createPluginDiscovery(app, loader, store, withPluginConfigSync(app, store, opts.configSync));
   host.provide.use(
@@ -381,6 +408,7 @@ export async function startAalis(opts: StartAalisOptions): Promise<App> {
       declaredProvides: name => discovery.declaredProvides(name),
       loadFailure: name => discovery.loadFailure(name),
       reload: name => discovery.reload(name),
+      addDirectory: dir => attachPluginDirectory(app, discovery, loader, dir),
     },
     { exclusive: true },
   );
@@ -441,15 +469,9 @@ export async function startAalis(opts: StartAalisOptions): Promise<App> {
   // 典型链条：A 缺 apiKey 激活失败（有 ERROR）→ 依赖 A 所提供服务的 B 静默挂起，
   // 用户只看到 A 的报错，会以为「只是 A 不可用」，不知道 B 也一并废了
   // （实例：embedding-openai 缺 key → memory-vector 永远不激活，向量记忆整个不工作）。
-  // 缺的沿依赖链追到根（失败、停用、没有提供者、成环）报 warn；没在跑的插件会提供什么按它的包清单认。
-  // 判据与写法同 plugin-doctor 与 WebUI（api-doctor 的 unmetDependencies）；日志取说法的原文
-  const unmetByInstance = unmetDependencies(app.plugins.getStatus(), servicesBySeat(host.services.use), name =>
-    discovery.declaredProvides(name),
-  );
-  for (const [instance, unmet] of unmetByInstance) {
-    if (unmet.lacking.length > 0)
-      app.logger.warn(`插件 "${instance}" 依赖未满足，未激活：${describeUnmet(unmet).source}`);
-  }
+  // 这里各报一句，只点名缺的服务（见 unprovidedServices）
+  for (const [instance, missing] of unprovidedServices(app.plugins.getStatus(), host.services.use))
+    app.logger.warn(`插件 "${instance}" 依赖未满足，未激活：缺少服务 ${missing.join('、')}`);
 
   // 向重启我们的父进程回报「已启动」。父进程据此决定放手退出，还是判定本次
   // 更新失败并回滚（见 providers.ts 的 createProcessRespawnStrategy）。
@@ -468,7 +490,5 @@ export async function startAalis(opts: StartAalisOptions): Promise<App> {
 
   // 配置外部变更热重载（provider 不支持 watch 时为 no-op）；文件里新增的后缀实例经发现驱动登记。
   installConfigHotReload(app, store, discovery, opts.configSync);
-  // self/plugins 的变动：新出现的装载，构建产物变了的重新导入，不在了的卸下
-  watchSelfPlugins(app, discovery, loader);
   return app;
 }

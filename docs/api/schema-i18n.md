@@ -6,7 +6,7 @@
 
 ## 概述
 
-给人看的文字一律是**文字对象**（`TextRef`）：取自所属包原文字典里的一个键，带参数与按原文渲染的整句，纯数据、可落盘。产出文字的一方只依赖本包；出口在 i18n 服务在场时按读者的语言渲染，不在场时按原文语言渲染。服务契约见 [api-i18n](./api-i18n.md)，插件里怎么组织字典、哪些文字要翻见 [多语言：给人看的文字](https://aalis.acenyan.com/guide/i18n)。
+给人看的文字一律是**文字对象**（`TextRef`）：取自所属包原文字典里的一个键，带参数与按原文渲染的整句，纯数据、可落盘。产出文字的一方只依赖本包；出口在 i18n 服务在场时按读者的语言渲染，不在场时按原文语言渲染。服务契约见 [api-i18n](https://aalis.acenyan.com/api/api-i18n)，插件里怎么组织字典、哪些文字要翻见 [多语言：给人看的文字](https://aalis.acenyan.com/guide/i18n)。
 
 零运行时依赖、不用 `node:` 模块，浏览器里同样可用。本页前半是插件作者用的导出，「宿主与出口用的」一节是目录、语言包索引与语言工具。
 
@@ -178,6 +178,6 @@ type TextIssue =
 
 ## 相关
 
-- 服务契约、出口的写法与语言包贡献点：[api-i18n](./api-i18n.md)
+- 服务契约、出口的写法与语言包贡献点：[api-i18n](https://aalis.acenyan.com/api/api-i18n)
 - 默认实现：[plugin-i18n](https://aalis.acenyan.com/plugins/plugin-i18n)
 - 插件作者的做法：[多语言：给人看的文字](https://aalis.acenyan.com/guide/i18n)

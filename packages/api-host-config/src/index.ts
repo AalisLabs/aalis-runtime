@@ -7,9 +7,8 @@
  * 管理类插件在 uses 里声明它；没有宿主提供时，声明 optional 的插件要自行降级。
  */
 
-import type {} from '@aalis/api-events'; // declaration merging 锚点（下方 AalisEvents 增强）
 import { defineService, type PreferenceScope } from '@aalis/core';
-import { type TextRef, textOf } from '@aalis/schema-i18n';
+import { type Localized, type TextRef, textOf } from '@aalis/schema-i18n';
 import { t } from './texts.js';
 
 /**
@@ -17,7 +16,7 @@ import { t } from './texts.js';
  *
  * ```ts
  * declare module '@aalis/api-host-config' {
- *   interface AalisConfig {
+ *   interface ConfigDocument {
  *     owners?: Array<{ platform: string; userId: string }>;
  *   }
  * }
@@ -25,7 +24,7 @@ import { t } from './texts.js';
  *
  * `[key: string]: unknown` 兜底：没做 declaration merging 的插件也能读到自己的顶层字段（类型为 unknown）。
  */
-export interface AalisConfig {
+export interface ConfigDocument {
   logLevel: string;
   plugins: Record<string, Record<string, unknown>>;
   /** 被禁用的插件实例 id；宿主登记插件时据此以禁用态登记 */
@@ -73,16 +72,24 @@ export interface HostConfig {
    * （与 Node 宿主的缺省一致）。替宿主写插件配置的管理面（如 WebUI）按它决定裁不裁，与宿主同一政策。
    */
   readonly trimUnknownFields?: boolean;
+  /**
+   * 文档在内存里确实被改了之后调用 fn，含义是「请重读」，不说明改了哪里：写方法改完、且改前改后确实不同时（写入相同的值
+   * 不调；读法交出的是复制品，就地改了再写回照常调；setPluginEnabled 不调，启停由插件管理面的 watch 通知），applyPluginConfig
+   * 受理且文档变了时（落盘失败也调，refused 不调），加载插件时补写了它的配置段之后（默认值、裁剪），配置热重载换下文档之后
+   * （解析失败、文档没换不调）。不表示已落盘。
+   * 登记时不调；改动之后的下一个微任务里调，期间的多次改动合并成一次；fn 抛错或返回被拒的 Promise 由宿主记一条 error，
+   * 不影响别的订阅方。返回退订。要随本插件的激活撤回，经选择层的 follow 登记：`caps.hostConfig.follow(config => config.watch(fn))`
+   */
+  watch(fn: () => void | Promise<void>): () => void;
   /** 一个顶层字段（复制品：改它不影响文档，要改经 set 写回） */
-  get<K extends keyof AalisConfig>(key: K): AalisConfig[K];
+  get<K extends keyof ConfigDocument>(key: K): ConfigDocument[K];
   /** 整份文档（复制品：改它不影响文档，要改经各写方法写回） */
-  getAll(): Readonly<AalisConfig>;
+  getAll(): Readonly<ConfigDocument>;
   /**
    * 写一个顶层字段，只改文档。`plugins` 不经这里整块替换（会绕过 setPluginConfig 的形态检查），宿主抛错；
-   * 改插件配置用 {@link HostConfig.applyPluginConfig} 或 setPluginConfig。存的是 value 的复制品，写完再改它不影响文档。
-   * 与原值相同时不发 `host-config:changed`
+   * 改插件配置用 {@link HostConfig.applyPluginConfig} 或 setPluginConfig。存的是 value 的复制品，写完再改它不影响文档
    */
-  set<K extends keyof AalisConfig>(key: K, value: AalisConfig[K]): void;
+  set<K extends keyof ConfigDocument>(key: K, value: ConfigDocument[K]): void;
   /**
    * 实例在文档里的配置：密钥字段上是引用，不是原值（要原值读 `caps.config`）。返回复制品：改它不影响文档，
    * 要改经 {@link HostConfig.applyPluginConfig} 或 setPluginConfig 写回
@@ -118,6 +125,11 @@ export interface HostConfig {
    * 键不在 {@link HostConfig.unreferencedSecrets} 里（不在密钥存储里，或还被引用）时抛错
    */
   removeSecret(key: string): void;
+  /**
+   * 配置里引用了密钥存储里没有的键的已登记实例，各带它悬空的引用：`path` 是字段在该实例配置里的位置，`key` 是引用的键。
+   * 这样的引用宿主原样交给插件：经 `parseConfig` 读配置的插件激活失败，不经它的照常激活、拿到的是引用对象
+   */
+  danglingSecrets(): Array<{ instanceId: string; refs: Array<{ path: string; key: string }> }>;
   isPluginDisabled(instanceId: string): boolean;
   setPluginEnabled(instanceId: string, enabled: boolean): void;
   /** 服务偏好（服务名 → 偏好的 contextId，复制品）。给 `scope.for`（插件实例 id）是那个插件的本插件偏好，不给是全局偏好 */
@@ -160,33 +172,21 @@ export function isConfigSaveRefused(err: unknown): boolean {
 export const hostConfig = defineService<HostConfig>('host-config');
 
 /**
- * 只读窄面：本实例在配置文档里的那一段。与 {@link hostConfig} 同一个服务名、描述符对象不同，只供消费（写在插件的 uses 里），
+ * 只读窄面：本实例在配置文档里的那一段，与文档变了的通知。与 {@link hostConfig} 同一个服务名、描述符对象不同，只供消费（写在插件的 uses 里），
  * 不能拿去 provide：那会在同一个服务名下造出第二家提供者，也会触发同名服务来自两个描述符的告警。
  */
 export interface OwnHostConfig {
   /** 本实例在配置文档里的那一段（复制品，文档形态）；没有这一段时为空对象 */
   get(): Record<string, unknown>;
+  /** 配置文档变了时调用 fn，约定同 {@link HostConfig.watch}：整份文档里哪里变了都调，不只是本实例那一段 */
+  watch(fn: () => void | Promise<void>): () => void;
 }
 
 /** 见 {@link OwnHostConfig}。返回新对象，不经原型链挂到完整的提供者上；复制品由 getPluginConfig 交出 */
 export const ownHostConfig = defineService<HostConfig, OwnHostConfig>('host-config', port => ({
   get: () => port.provider.getPluginConfig(port.id),
+  watch: fn => port.provider.watch(fn),
 }));
-
-/** 宿主配置文档在内存里改了哪里：只改了一个实例的配置段时带它的 id，其余（顶层字段、服务偏好、热重载换下整份文档）带 document */
-export type HostConfigChange = { readonly instanceId: string } | { readonly document: true };
-
-declare module '@aalis/api-events' {
-  interface AalisEvents {
-    /**
-     * 宿主配置文档在内存里确实被改了，由宿主发，别的插件不发：host-config 的写方法改完、且改前改后确实不同时（写入相同的值
-     * 不发；读法交出的是复制品，就地改了再写回照常发；setPluginEnabled 不发，启停由插件管理面的 watch 通知），applyPluginConfig
-     * 受理且文档变了时（落盘失败也发，refused 不发），加载插件时补写了它的配置段之后（默认值、裁剪），配置热重载换下文档之后
-     * （解析失败、文档没换不发）。不表示已落盘，也不保证恰好一次：一次写入可能连带几次。订阅方按 change 决定要不要重读
-     */
-    'host-config:changed': [change: HostConfigChange];
-  }
-}
 
 /**
  * 落盘失败的那一句：拒写（{@link isConfigSaveRefused}）说已在运行态生效、未写入配置文件，并按 `reconcile` 说之后怎样与文件
@@ -197,3 +197,12 @@ export function saveFailureText(err: unknown, reconcile: 'reload' | 'restart'): 
     ? t('notWritten', { error: textOf(err), reconcile })
     : t('writeFailed', { error: textOf(err) });
 }
+
+/**
+ * 宿主写进配置文件的说明（各键上方的注释）的渲染：宿主把整份说明交给 render，拿回文字对象都换成文字的同形值。
+ * 由管语言的插件提供，按宿主读者的语言渲染；没有提供者时、render 抛错时宿主按原文写
+ */
+export interface HostConfigNotes {
+  render<T>(value: T): Localized<T>;
+}
+export const hostConfigNotes = defineService<HostConfigNotes>('host-config-notes');

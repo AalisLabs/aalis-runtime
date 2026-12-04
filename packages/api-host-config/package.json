@@ -1,6 +1,6 @@
 {
   "name": "@aalis/api-host-config",
-  "version": "0.6.0-beta.1",
+  "version": "0.6.0-beta.2",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -23,7 +23,6 @@
     "dev": "tsc --watch"
   },
   "dependencies": {
-    "@aalis/api-events": "workspace:>=0.1.2-beta.1 <1.0.0",
     "@aalis/schema-i18n": "workspace:>=0.1.0 <1.0.0"
   },
   "devDependencies": {
@@ -38,5 +37,5 @@
     "aalis",
     "aalis-api"
   ],
-  "description": "宿主配置文档契约：host-config 服务描述符与配置文档类型（AalisConfig，供各域 declaration merging）"
+  "description": "宿主配置文档契约：host-config 服务描述符与配置文档类型（ConfigDocument，供各域 declaration merging）"
 }

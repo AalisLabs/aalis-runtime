@@ -1,6 +1,6 @@
 {
   "name": "@aalis/runtime",
-  "version": "0.23.0-beta.1",
+  "version": "0.23.0-beta.2",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -13,7 +13,7 @@
   },
   "homepage": "https://github.com/AalisLabs/Aalis#readme",
   "type": "module",
-  "description": "Aalis 独立部署运行时：node_modules 插件加载 + YAML 配置 + 一行启动 startAalis",
+  "description": "Aalis 独立部署运行时：node_modules 插件加载 + YAML 配置 + 一行启动 start",
   "keywords": [
     "aalis",
     "aalis-runtime"
@@ -33,18 +33,15 @@
   "dependencies": {
     "chalk": "^5.4.0",
     "yaml": "^2.7.0",
-    "@aalis/schema-config": "workspace:>=0.18.0-beta.1 <1.0.0",
+    "@aalis/schema-config": "workspace:>=0.18.0-beta.2 <1.0.0",
     "@aalis/schema-log": "workspace:>=0.2.1-beta.1 <1.0.0",
-    "@aalis/api-doctor": "workspace:>=0.12.0-beta.1 <1.0.0",
-    "@aalis/api-plugin-source": "workspace:>=0.4.0-beta.1 <1.0.0",
-    "@aalis/api-host-config": "workspace:>=0.6.0-beta.1 <1.0.0",
-    "@aalis/api-i18n": "workspace:>=0.1.2-beta.1 <1.0.0",
-    "@aalis/api-host-logs": "workspace:>=0.1.2-beta.1 <1.0.0",
-    "@aalis/api-host-paths": "workspace:>=0.4.0-beta.1 <1.0.0",
-    "@aalis/api-host-restart": "workspace:>=0.1.1-beta.1 <1.0.0",
-    "@aalis/api-host-shutdown": "workspace:>=0.1.0-beta.1 <1.0.0",
-    "@aalis/schema-i18n": "workspace:>=0.1.0 <1.0.0",
-    "@aalis/api-events": "workspace:>=0.1.2-beta.1 <1.0.0"
+    "@aalis/api-plugin-source": "workspace:>=0.4.0-beta.2 <1.0.0",
+    "@aalis/api-host-config": "workspace:>=0.6.0-beta.2 <1.0.0",
+    "@aalis/api-host-logs": "workspace:>=0.1.2-beta.2 <1.0.0",
+    "@aalis/api-host-paths": "workspace:>=0.4.0-beta.2 <1.0.0",
+    "@aalis/api-host-restart": "workspace:>=0.1.1-beta.2 <1.0.0",
+    "@aalis/api-host-shutdown": "workspace:>=0.1.0-beta.2 <1.0.0",
+    "@aalis/schema-i18n": "workspace:>=0.1.0 <1.0.0"
   },
   "peerDependencies": {
     "@aalis/core": ">=0.24.0-beta.1 <1.0.0"

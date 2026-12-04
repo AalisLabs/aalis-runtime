@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, normalize, resolve } from 'node:path';
-import { DATA_DIR_NAME, DEFAULT_APP_NAMES, envPrefix, type HostPaths } from '@aalis/api-host-paths';
+import { DATA_DIR_NAME, envPrefix, type HostPaths } from '@aalis/api-host-paths';
 import { CORE_CONFIG_SCHEMA, defaultsFrom } from '@aalis/schema-config';
 import { stringify as stringifyYaml } from 'yaml';
 
@@ -38,7 +38,7 @@ const SECRETS_FILE = 'secrets.yaml';
  * `--init` 只在空目录、或只有宿主自己的条目（上次初始化中途失败留下的）的目录里做。插件的数据所在的目录不在其列：
  * 主配置不在而它们在，是一个用过的数据目录丢了主配置，不往上面铺默认配置
  */
-const LAYOUT_ENTRIES: ReadonlySet<string> = new Set(['logs', 'run', 'self', SECRETS_FILE, '.DS_Store']);
+const LAYOUT_ENTRIES: ReadonlySet<string> = new Set(['logs', 'run', SECRETS_FILE, '.DS_Store']);
 
 /**
  * 绝对路径。Windows 上还要带盘符或 UNC 前缀：`\aalis` 这类按当前盘解析，仍然依赖 cwd。
@@ -156,17 +156,13 @@ function toAbsolute(value: string, userHome: string, cwd: string | undefined): s
 }
 
 /**
- * 由数据目录、安装集与应用名派生宿主自己用的各处路径；显示名原样带上，没给时是契约包的缺省显示名。
+ * 由数据目录、安装集与应用名派生宿主自己用的各处路径；显示名原样带上，没给时就是应用名。
  * 数据目录下放插件数据的各处不在这里：位置由提供存储的一方定
  */
 export function derivePaths(
   data: string,
   app: string,
-  {
-    name,
-    displayName = DEFAULT_APP_NAMES.displayName,
-    profile,
-  }: { name: string; displayName?: string; profile?: string },
+  { name, displayName = name, profile }: { name: string; displayName?: string; profile?: string },
 ): HostPaths {
   // 冻结：同一个对象交给每个插件，任何一处改了它（例如改 app）都会把别的插件的装卸目录一起带偏
   return Object.freeze({
@@ -179,7 +175,6 @@ export function derivePaths(
     secrets: join(data, SECRETS_FILE),
     logs: join(data, 'logs'),
     run: join(data, 'run'),
-    self: join(data, 'self'),
   });
 }
 
@@ -206,7 +201,7 @@ export function initDataDir(paths: HostPaths): void {
   }
   mkdirSync(paths.data, { recursive: true, mode: 0o700 });
   chmodSync(paths.data, 0o700);
-  for (const dir of [paths.logs, paths.run, paths.self]) mkdirSync(dir, { recursive: true });
+  for (const dir of [paths.logs, paths.run]) mkdirSync(dir, { recursive: true });
   // 密钥文件先建：主配置是初始化的判据，最后写，中途失败时下次仍能重新初始化
   if (existsSync(paths.secrets)) chmodSync(paths.secrets, 0o600);
   else writeFileSync(paths.secrets, '', { mode: 0o600, flag: 'wx' });

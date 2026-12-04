@@ -8,12 +8,12 @@
 
 配置文档记录「下次启动用什么」：插件配置、禁用名单、服务偏好与各域业务字段（如 authority 的 `owners`）。core 只持运行态（各实例的配置、禁用态、服务偏好），不读写配置文档；文档的读写与落盘由宿主负责。
 
-本包定义 `hostConfig` 描述符（服务名 `host-config`）、读写面 `HostConfig` 与配置文档类型 `AalisConfig`，不含实现。Node 宿主 `@aalis/runtime` 把 `aalis.config.yaml` 以本服务独占登记在根上；其他宿主要让插件读写文档，需自行 provide 本描述符。该服务由宿主而非插件提供，需要读写文档的插件（WebUI、市场、authority 等）在 `uses` 里显式声明，通常写成 `optional(hostConfig)`，宿主未提供时自行降级。
+本包定义 `hostConfig` 描述符（服务名 `host-config`）、读写面 `HostConfig` 与配置文档类型 `ConfigDocument`，不含实现。Node 宿主 `@aalis/runtime` 把 `aalis.config.yaml` 以本服务独占登记在根上；其他宿主要让插件读写文档，需自行 provide 本描述符。该服务由宿主而非插件提供，需要读写文档的插件（WebUI、市场、authority 等）在 `uses` 里显式声明，通常写成 `optional(hostConfig)`，宿主未提供时自行降级。
 
 ## 配置文档类型
 
 ```ts
-interface AalisConfig {
+interface ConfigDocument {
   logLevel: string;
   plugins: Record<string, Record<string, unknown>>;
   /** 被禁用的插件实例 id；宿主登记插件时据此以禁用态登记 */
@@ -32,7 +32,7 @@ interface AalisConfig {
 import type {} from '@aalis/api-host-config'; // declaration merging 锚点
 
 declare module '@aalis/api-host-config' {
-  interface AalisConfig {
+  interface ConfigDocument {
     myFeature?: { enabled: boolean };
   }
 }
@@ -68,15 +68,17 @@ definePlugin({
 ```ts
 interface HostConfig {
   readonly trimUnknownFields?: boolean;
-  get<K extends keyof AalisConfig>(key: K): AalisConfig[K];
-  getAll(): Readonly<AalisConfig>;
-  set<K extends keyof AalisConfig>(key: K, value: AalisConfig[K]): void;
+  watch(fn: () => void | Promise<void>): () => void; // 文档在内存里被改了之后调 fn，见下文「变化通知」
+  get<K extends keyof ConfigDocument>(key: K): ConfigDocument[K];
+  getAll(): Readonly<ConfigDocument>;
+  set<K extends keyof ConfigDocument>(key: K, value: ConfigDocument[K]): void;
   getPluginConfig<T extends Record<string, unknown> = Record<string, unknown>>(instanceId: string): T;
   setPluginConfig(instanceId: string, config: Record<string, unknown>): void;
   applyPluginConfig(instanceId: string, submitted: Record<string, unknown>): Promise<ApplyPluginConfigResult>;
   removePluginConfig(instanceId: string): void; // 只改文档；落盘后不再被任何配置引用的密钥由宿主一并删掉
   unreferencedSecrets(): string[]; // 密钥存储里没有被任何配置段引用的键，只有键名
   removeSecret(key: string): void; // 删一个没有被引用的键，落盘后生效
+  danglingSecrets(): Array<{ instanceId: string; refs: Array<{ path: string; key: string }> }>; // 悬空的密钥引用
   isPluginDisabled(instanceId: string): boolean;
   setPluginEnabled(instanceId: string, enabled: boolean): void;
   getServicePreferences(scope?: { for?: string }): Record<string, string>;
@@ -92,7 +94,7 @@ type ApplyPluginConfigResult =
 
 本接口读写的都是**文档形态**：schema 里 `secret: true` 的字段在文档里是引用 `{ $secret: '<键>' }`，值在宿主的密钥存储里（Node 宿主是数据目录的 `secrets.yaml`），宿主交给插件（运行态、`config` 服务）之前解析成原值。
 
-- `trimUnknownFields`：宿主的裁剪政策。为 `true` 时宿主同步插件配置会按 `configSchema` 删掉 schema 外字段，不声明时按 `true` 处理；替宿主写插件配置的管理面（如 WebUI 保存插件配置）按它决定裁不裁，与宿主同一政策。Node 宿主取 `startAalis({ configSync })` 的 `trimUnknownFields`，缺省为 `true`；别的宿主保留未知字段时 provide 本服务须填 `false`。
+- `trimUnknownFields`：宿主的裁剪政策。为 `true` 时宿主同步插件配置会按 `configSchema` 删掉 schema 外字段，不声明时按 `true` 处理；替宿主写插件配置的管理面（如 WebUI 保存插件配置）按它决定裁不裁，与宿主同一政策。Node 宿主取 `start({ configSync })` 的 `trimUnknownFields`，缺省为 `true`；别的宿主保留未知字段时 provide 本服务须填 `false`。
 - `set` 写一个顶层字段，只改文档。`plugins` 不能经它整块替换，宿主会抛错；改插件配置用 `applyPluginConfig` 或 `setPluginConfig`。
 - `getPluginConfig` 返回实例在文档里的配置，密钥字段上是引用、不是原值；插件要原值读自己的 `config`。
 - 读法（`get`、`getAll`、`getPluginConfig`、`getServicePreferences`）返回复制品，写方法存的也是入参的复制品：之后改这些对象都不影响文档，要改经写方法写回。
@@ -100,6 +102,7 @@ type ApplyPluginConfigResult =
 - `setPluginConfig` 只写文档、不改运行态，只收文档形态：宿主有密钥存储、且查得到该实例的 schema 时，密钥字段上的非空明文（例如把 `config` 服务给的运行态原样写回）抛错，不让原值进文档。
 - `applyPluginConfig` 改一个实例的配置并让它生效，见下文[改插件配置](#改插件配置)。
 - `unreferencedSecrets` 列出密钥存储里没有被任何配置段引用的键，只有键名、不带值；没登记的实例留下的配置段里的引用照算，宿主没有密钥存储时为空。`removeSecret` 删其中一个：`save()` 之后由宿主从密钥存储里删掉，那时又被配置引用了的留着；键不在 `unreferencedSecrets()` 里（不在密钥存储里，或还被引用）时抛错。
+- `danglingSecrets` 列出配置里引用了密钥存储里没有的键的已登记实例，各带它悬空的引用：`path` 是字段在该实例配置里的位置，`key` 是引用的键。这样的引用宿主原样交给插件：经 `parseConfig` 读配置的插件激活失败，不经它的照常激活、拿到的是引用对象。诊断插件的检查 `config.secrets` 读它。
 - 三个服务偏好方法的 `scope` 与 core 的 `services.prefer` 同形：给 `for`（插件实例 id）读写那个插件的本插件偏好（文档的 `pluginServicePreferences`），不给读写全局偏好（`servicePreferences`）。删掉一个插件的最后一条本插件偏好时，它那一段一并去掉。两种偏好的用法与什么时候不该设本插件偏好，见 [运行态与配置文档](https://aalis.acenyan.com/core/config#服务偏好)。
 - 其余写方法只改文档，不改运行态。
 - 按实例 id 取放的方法遇到 `__proto__` / `constructor` / `prototype` 这类 id 抛「插件 id 不合法」。
@@ -127,23 +130,42 @@ type ApplyPluginConfigResult =
 ## 变化通知
 
 ```ts
-type HostConfigChange = { readonly instanceId: string } | { readonly document: true };
-// AalisEvents
-'host-config:changed': [change: HostConfigChange];
+watch(fn: () => void | Promise<void>): () => void;
 ```
 
-宿主配置文档在内存里确实被改了时由宿主发，别的插件不发：写方法改完、且改前改后确实不同时（写入相同的值不发；`setPluginEnabled` 不发，启停另有 `plugins` 服务的 `watch`），`applyPluginConfig` 受理且文档变了时（落盘失败也发），加载插件时补写了它的配置段之后，配置热重载换下文档之后。只改了一个实例的配置段时带它的 `instanceId`，其余带 `document`。不表示已落盘，也不保证恰好一次。会话设置、会话服务与 WebUI 据此重取。
+文档在内存里确实被改了之后调用 `fn`，含义是「请重读」，不说明改了哪里：写方法改完、且改前改后确实不同时（写入相同的值不调；读法交出的是复制品，就地改了再写回照常调；`setPluginEnabled` 不调，启停由 `plugins` 服务的 `watch` 通知），`applyPluginConfig` 受理且文档变了时（落盘失败也调，`refused` 不调），加载插件时补写了它的配置段之后（默认值、裁剪），配置热重载换下文档之后（解析失败、文档没换不调）。不表示已落盘。
+
+登记时不调；改动之后的下一个微任务里调，期间的多次改动合并成一次。`fn` 抛错或返回被拒的 Promise 由宿主记一条 error，不影响别的订阅方。返回退订。要随本插件的激活撤回，经选择层的 `follow` 登记：
+
+```ts
+// uses: { hostConfig: optional(hostConfig) }
+caps.hostConfig.follow(config => config.watch(reread));
+```
+
+只读窄面 `ownHostConfig` 带同一个 `watch`，只要通知、不写文档的插件声明窄面即可。权限、语言、会话服务、触发策略与 WebUI 服务端据此重读。
 
 ## 只读窄面 `ownHostConfig`
 
 ```ts
 interface OwnHostConfig {
   get(): Record<string, unknown>;   // 本实例在配置文档里的那一段（复制品，文档形态）；没有这一段时为空对象
+  watch(fn: () => void | Promise<void>): () => void;   // 同 HostConfig.watch：整份文档里哪里变了都通知
 }
-const ownHostConfig: ServiceDescriptor;   // 与 hostConfig 同一个服务名，业务层只有 get
+const ownHostConfig: ServiceDescriptor;   // 与 hostConfig 同一个服务名，业务层只有 get 与 watch
 ```
 
-插件读自己那一段配置的文档形态时声明它（如 `document: optional(ownHostConfig)`），不必声明整份 `hostConfig`。会话设置的读取器经它取可按会话覆盖的字段的全局层。只供消费，写在 `uses` 里，不能拿去 provide。
+插件读自己那一段配置的文档形态、或只要文档变化的通知时声明它（如 `document: optional(ownHostConfig)`），不必声明整份 `hostConfig`。会话设置的读取器经它取可按会话覆盖的字段的全局层。只供消费，写在 `uses` 里，不能拿去 provide。
+
+## 配置文件里说明的渲染 `hostConfigNotes`
+
+```ts
+interface HostConfigNotes {
+  render<T>(value: T): Localized<T>;
+}
+const hostConfigNotes: ServiceDescriptor;   // 服务名 host-config-notes
+```
+
+宿主写配置文件时在各键上方写说明（见 [运行态与配置文档](https://aalis.acenyan.com/core/config)），说明是文字对象：宿主把整份说明交给 `render`，拿回文字对象都换成文字的同形值。由管语言的插件提供（`@aalis/plugin-i18n` 按宿主读者的语言渲染）；没有提供者时、`render` 抛错时宿主按原文写。
 
 ## 落盘失败的说法
 

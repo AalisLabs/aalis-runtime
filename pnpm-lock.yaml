@@ -30,54 +30,8 @@ importers:
         specifier: ^2.7.0
         version: 2.8.3
 
-  packages/api-contributions:
-    devDependencies:
-      '@aalis/core':
-        specifier: workspace:*
-        version: link:../core
-      '@types/node':
-        specifier: ^22.0.0
-        version: 22.19.15
-      typescript:
-        specifier: ^5.7.0
-        version: 5.9.3
-
-  packages/api-doctor:
-    dependencies:
-      '@aalis/api-events':
-        specifier: workspace:>=0.1.2-beta.1 <1.0.0
-        version: link:../api-events
-      '@aalis/schema-i18n':
-        specifier: workspace:>=0.1.0 <1.0.0
-        version: link:../schema-i18n
-    devDependencies:
-      '@aalis/core':
-        specifier: workspace:*
-        version: link:../core
-      '@types/node':
-        specifier: ^22.0.0
-        version: 22.19.15
-      typescript:
-        specifier: ^5.7.0
-        version: 5.9.3
-
-  packages/api-events:
-    devDependencies:
-      '@aalis/core':
-        specifier: workspace:*
-        version: link:../core
-      '@types/node':
-        specifier: ^22.0.0
-        version: 22.19.15
-      typescript:
-        specifier: ^5.7.0
-        version: 5.9.3
-
   packages/api-host-config:
     dependencies:
-      '@aalis/api-events':
-        specifier: workspace:>=0.1.2-beta.1 <1.0.0
-        version: link:../api-events
       '@aalis/schema-i18n':
         specifier: workspace:>=0.1.0 <1.0.0
         version: link:../schema-i18n
@@ -140,25 +94,6 @@ importers:
         specifier: ^5.7.0
         version: 5.9.3
 
-  packages/api-i18n:
-    dependencies:
-      '@aalis/api-contributions':
-        specifier: workspace:>=0.2.2-beta.1 <1.0.0
-        version: link:../api-contributions
-      '@aalis/schema-i18n':
-        specifier: workspace:>=0.1.0 <1.0.0
-        version: link:../schema-i18n
-    devDependencies:
-      '@aalis/core':
-        specifier: workspace:*
-        version: link:../core
-      '@types/node':
-        specifier: ^22.0.0
-        version: 22.19.15
-      typescript:
-        specifier: ^5.7.0
-        version: 5.9.3
-
   packages/api-plugin-source:
     devDependencies:
       '@aalis/core':
@@ -182,35 +117,26 @@ importers:
 
   packages/runtime:
     dependencies:
-      '@aalis/api-doctor':
-        specifier: workspace:>=0.12.0-beta.1 <1.0.0
-        version: link:../api-doctor
-      '@aalis/api-events':
-        specifier: workspace:>=0.1.2-beta.1 <1.0.0
-        version: link:../api-events
       '@aalis/api-host-config':
-        specifier: workspace:>=0.6.0-beta.1 <1.0.0
+        specifier: workspace:>=0.6.0-beta.2 <1.0.0
         version: link:../api-host-config
       '@aalis/api-host-logs':
-        specifier: workspace:>=0.1.2-beta.1 <1.0.0
+        specifier: workspace:>=0.1.2-beta.2 <1.0.0
         version: link:../api-host-logs
       '@aalis/api-host-paths':
-        specifier: workspace:>=0.4.0-beta.1 <1.0.0
+        specifier: workspace:>=0.4.0-beta.2 <1.0.0
         version: link:../api-host-paths
       '@aalis/api-host-restart':
-        specifier: workspace:>=0.1.1-beta.1 <1.0.0
+        specifier: workspace:>=0.1.1-beta.2 <1.0.0
         version: link:../api-host-restart
       '@aalis/api-host-shutdown':
-        specifier: workspace:>=0.1.0-beta.1 <1.0.0
+        specifier: workspace:>=0.1.0-beta.2 <1.0.0
         version: link:../api-host-shutdown
-      '@aalis/api-i18n':
-        specifier: workspace:>=0.1.2-beta.1 <1.0.0
-        version: link:../api-i18n
       '@aalis/api-plugin-source':
-        specifier: workspace:>=0.4.0-beta.1 <1.0.0
+        specifier: workspace:>=0.4.0-beta.2 <1.0.0
         version: link:../api-plugin-source
       '@aalis/schema-config':
-        specifier: workspace:>=0.18.0-beta.1 <1.0.0
+        specifier: workspace:>=0.18.0-beta.2 <1.0.0
         version: link:../schema-config
       '@aalis/schema-i18n':
         specifier: workspace:>=0.1.0 <1.0.0
